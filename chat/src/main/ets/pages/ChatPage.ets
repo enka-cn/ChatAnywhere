@@ -7,6 +7,7 @@
  * 视觉全部走 `Theme / Layout / Icons`；输入框「+」只做附件；
  * 长按消息保留复制 / 编辑 / 重试 / 分支 / 沉淀技能。
  */
+import { common } from '@kit.AbilityKit';
 import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
@@ -34,6 +35,7 @@ import { SourcePane } from '../components/SourcePane';
 import { AttachSheet } from '../components/AttachSheet';
 import { IconBtn } from '../components/IconBtn';
 import { PersonaSheet } from '../components/PersonaSheet';
+import { ImageEncoder } from '../util/ImageEncoder';
 
 /** 底部半模态模式。 */
 const SHEET_PERSONA: string = 'persona';
@@ -682,7 +684,14 @@ struct ChatPage {
     }
     const id: string = `att_${Date.now()}_${this.pendingAttachments.length}`;
     const name: string = kind === 'link' ? hostOf(uri) : fileNameOf(uri);
-    const ref: AttachmentRef = { id: id, name: name, kind: kind, uri: uri };
+    // 图片统一由 ImageEncoder 压成 JPEG，mimeType 固定 image/jpeg；其它类型留空由运行时推断。
+    const ref: AttachmentRef = {
+      id: id,
+      name: name,
+      kind: kind,
+      uri: uri,
+      mimeType: kind === 'image' ? 'image/jpeg' : ''
+    };
     this.pendingAttachments = this.pendingAttachments.concat([ref]);
   }
 
@@ -703,8 +712,27 @@ struct ChatPage {
       options.maxSelectNumber = 9;
       const result: photoAccessHelper.PhotoSelectResult =
         await new photoAccessHelper.PhotoViewPicker().select(options);
+      const hostContext = this.getUIContext().getHostContext();
+      const context: common.UIAbilityContext = (hostContext !== undefined && hostContext !== null)
+        ? hostContext as common.UIAbilityContext
+        : AppServices.get().requireContext();
       for (const uri of result.photoUris) {
-        this.addAttachment(uri, 'image');
+        try {
+          // 相册返回 file://media/Photo/...，必须读入沙箱并压成 JPEG，不能直接当远程 file_id 发送
+          const sandboxPath: string = await ImageEncoder.importToSandbox(uri, context);
+          this.addAttachment(sandboxPath, 'image');
+        } catch (e) {
+          let detail: string = '未知错误';
+          try {
+            const message: string = (e as Error).message;
+            if (message !== undefined && message !== null && message.length > 0) {
+              detail = message;
+            }
+          } catch (inner) {
+            // 非 Error 抛出：沿用默认文案
+          }
+          this.toast(`图片读取失败：${detail}`);
+        }
       }
       this.sheetOpen = false;
     } catch (e) {

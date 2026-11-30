@@ -454,17 +454,51 @@ export class DeepSeekResponsesAdapter implements ProviderAdapter {
     return rec;
   }
 
-  /** 图片：仅 flash 系支持 input_image；无 fileId 时降级成文字占位。 */
+  /**
+   * 图片投影（v3.9，修复"发图后服务端收到空输入"）：
+   * - 视觉能力判断改为**大小写不敏感**：`modelId.toLowerCase().indexOf('flash') >= 0`；
+   * - `fileId` 仅当以 `file-api-` 开头（真正的 Files API id）才作为 `file_id` 回传；
+   * - `dataUrl` 仅当以 `data:image/` 或 `http(s)://` 开头才作为 `image_url` 回传；
+   * - **绝不**把 `file://` / 沙箱路径塞进 `file_id` 或 `image_url`
+   *   （服务端会当成未知 item / 非法 URL，轻则忽略图片、重则 400 或表现为"空输入"）；
+   * - 两者都不可用时返回文字占位，同一条 message 里的 `input_text` 仍完整保留。
+   */
   private imagePart(item: CanonicalItem, profile: ModelProfile): Object | null {
-    const supportsVision: boolean = profile.modelId.indexOf('flash') >= 0;
-    if (supportsVision && item.fileId !== undefined && item.fileId.length > 0) {
-      const part: Record<string, Object> = newObjectRecord();
-      part['type'] = 'input_image';
-      part['file_id'] = item.fileId;
-      return part;
+    const supportsVision: boolean = profile.modelId.toLowerCase().indexOf('flash') >= 0;
+    if (supportsVision) {
+      const fileId: string = item.fileId === undefined || item.fileId === null ? '' : item.fileId.trim();
+      if (fileId.length > 0 && fileId.indexOf('file-api-') === 0) {
+        const byFileId: Record<string, Object> = newObjectRecord();
+        byFileId['type'] = 'input_image';
+        byFileId['file_id'] = fileId;
+        return byFileId;
+      }
+      const dataUrl: string = item.dataUrl === undefined || item.dataUrl === null ? '' : item.dataUrl.trim();
+      if (this.isDispatchableImageUrl(dataUrl)) {
+        const byUrl: Record<string, Object> = newObjectRecord();
+        byUrl['type'] = 'input_image';
+        byUrl['image_url'] = dataUrl;
+        return byUrl;
+      }
     }
-    const mime: string = item.mimeType === undefined ? '图片' : item.mimeType;
-    return this.textPart('input_text', `[${mime}，当前模型无法直接查看图片内容]`);
+    return this.textPart('input_text', this.imagePlaceholder(item));
+  }
+
+  /** 是否为可直接下发的图片地址：Data URL 或 http(s) URL（file:// / 沙箱路径一律不算）。 */
+  private isDispatchableImageUrl(value: string): boolean {
+    if (value.length === 0) {
+      return false;
+    }
+    if (value.indexOf('data:image/') === 0) {
+      return true;
+    }
+    return value.indexOf('http://') === 0 || value.indexOf('https://') === 0;
+  }
+
+  /** 图片无法下发时的文字占位（不暴露本地路径/文件名，避免误导用户）。 */
+  private imagePlaceholder(item: CanonicalItem): string {
+    const mime: string = item.mimeType === undefined || item.mimeType === null ? '' : item.mimeType;
+    return mime.length > 0 ? `[图片：当前通道无法读取该图片（${mime}）]` : '[图片：当前通道无法读取该图片]';
   }
 
   private functionTool(spec: ToolSpec): Record<string, Object> {

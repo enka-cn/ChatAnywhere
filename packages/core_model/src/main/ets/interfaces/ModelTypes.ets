@@ -64,6 +64,11 @@ export interface CanonicalItem {
   toolName?: string;
   /** tool_call 参数（原始 JSON 字符串，避免 ArkTS 动态对象）。 */
   argumentsJson?: string;
+  /**
+   * （v3.9，运行时临时字段，**不落库**）图片编码后的 Data URL，如 `data:image/jpeg;base64,...`。
+   * 发送前由运行时按需填充；Adapter 只读，图片字段 fileId / dataUrl 严格互斥。
+   */
+  dataUrl?: string;
   /** image / file_ref 优先使用 Files API file_id，避免大 Base64。 */
   fileId?: string;
   mimeType?: string;

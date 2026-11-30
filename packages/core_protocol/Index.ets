@@ -39,6 +39,7 @@ export { joinUrl, isHttpsUrl, bodySnippet } from './src/main/ets/util/UrlUtil';
 export {
   parseModelsResponse, modelsUrl, openAiCompatModelsUrl, modelIdsOf
 } from './src/main/ets/util/RemoteModels';
+export { redactRequestForLog } from './src/main/ets/util/RequestLog';
 export {
   newObjectRecord, asRecord, getStr, getNum, getBool, getObj, getObjList, getStrList, hasField, parseRecord,
   stringifyRecord

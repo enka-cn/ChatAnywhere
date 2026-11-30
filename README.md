@@ -5,7 +5,7 @@
 > UI 按 [`docs/design/chatanywhere_v3_pura_x_max.html`](docs/design/chatanywhere_v3_pura_x_max.html) 设计稿落地：**华为 Pura X Max 折叠形态（5.4″ 外屏 / 7.7″ 阔内屏）双栏 Master-Detail**、6 档思考、Cherry Studio 级角色配置、SKILL.md 编辑器。
 >
 > **交付状态**：4 个 HAR + entry HAP 全部落地，`hvigor assembleHap` **BUILD SUCCESSFUL**；
-> 纯逻辑 Node 单测 **38 个文件 / 535 条断言全绿**（含 72 项设计/架构静态门禁）；受环境限制（无签名证书、无模型 API Key）未做真机联调，详见 [§5 已知限制](#5-已知限制透明说明)。
+> 纯逻辑 Node 单测 **40 个文件 / 554 条断言全绿**（含 80 项设计/架构静态门禁）；受环境限制（无签名证书、无模型 API Key）未做真机联调，详见 [§5 已知限制](#5-已知限制透明说明)。
 
 ---
 
@@ -136,6 +136,7 @@ ChatAnyWhere/
 | 设计系统（v3.1） | chat/app/Theme.ets + components/IconBtn.ets | Pura X Max 精确色板（品牌蓝 `#2563EB`/`#4F83FF`）、原生舒适字号阶梯（正文档 15.5/行高 26）、尺寸（顶栏 48/折叠 44、栏宽 232·236·220、信源 288、输入圆角 24）、`IconBtn` 统一居中图标按钮（按压微缩反馈）；`base/dark` 46 键（含 8 个角色头像低饱和底色）；禁止硬编码色值 |
 | 角色与提示词（v3.2） | chat/app + SettingsPersonaView | **二级视图**：一级纵向列表（40×40 圆形头像 + 名称 + 默认标识 + 绑定模型摘要 + 右箭头，支持搜索/新建）→ 二级编辑（头像可选 10 图标 × 8 低饱和配色、提示词/采样参数/技能绑定/复制/删除/设默认）；`avatarIcon/avatarTone` 旧数据兼容 |
 | 真实模型与密钥（v3.2） | core_protocol + core_model + SettingsModelsView | **不再内置任何占位模型**：厂商预设 + 真实 `/models` 探测（DeepSeek / Anthropic / OpenAI 兼容），探测结果落 RDB `provider_models`，勾选启用的模型才出现在顶栏与角色配置；测试连接/拉取支持输入框未保存的新 Key；`VendorCard` 独立组件修复状态不刷新 |
+| 图片发送（v3.9） | chat + core_protocol | 相册图经 `ImageEncoder` 读入沙箱（最长边 ≤1920、JPEG q85、Base64）→ 运行时仅在请求克隆中注入 `dataUrl`（RDB 只存沙箱路径），读盘失败即中止并提示；三厂商投影：DeepSeek `image_url`/`file_id`(file-api-) 互斥、OpenAI `image_url.url`、Anthropic `source.base64`；请求日志脱敏（不含 Base64/headers） |
 | Markdown 排版（v3.7） | chat | 无序列表 5×5 圆点与首行中线严格对齐、有序序号行高、项距 6vp；链接 http/https 校验后系统浏览器打开；正文/列表/引用/表格长按划选；标题 10/2 呼吸间距 |
 | 代码块高亮（v3.7） | chat | `CodeHighlighter` 纯 ArkTS 词法器（8 类 token / 7 语言族，拼接保真）+ `CodeBlockView`：36vp 语言栏、一键复制 1.5s 反馈、横向滚动保行宽、等宽 13.5fp/21、日夜 GitHub Light / One Dark 双套色 |
 | 数学公式（v3.7） | chat + core_context | `MarkdownParser` 解析 `$$…$$`/`\[…\]`/`$…$`/`\(…\)`、`\lim/\sum/\int/\sqrt/\begin{` 及含加减号复合分数提升为块、`align→aligned`；`MathBlock` 本地 KaTeX（rawfile 548KB，零 CDN）Web 渲染 + 高度自适应 + 3s 降级源码；行内公式纯 ArkTS 映射（函数名 `\sin/\cos/\lim` 剥壳、`e^\xi→e^ξ`、`\frac{1}{24}→1/24`），零 WebView；BASE_PROMPT 统一 LaTeX 输出约定 |
@@ -200,6 +201,7 @@ pwsh tools/build.ps1
 | 附件能力 | 相册图片/PDF 文档/网页链接可附加并随用户消息落盘（`image`/`file_ref` items）；拍照入口暂不提供 | 拍照需相机权限与额外 Kit 授权；模型侧读图/读文件能力由各厂商适配器降级（部分仅 DeepSeek 支持 `file_id` 引用） |
 | 思考档位厂商差异 | OpenAI 兼容 `xhigh → high`（无 max 档）；DeepSeek `med` 发 `medium`（服务端归一化 high） | 各厂商参数集不同；只会降低思考强度，不会 400（详见 DEV_GUIDE §10.4） |
 | 线性马达触感（v3.3） | 思考档位跨档尝试轻振动（VIBRATE）；无马达/权限拒绝/异常时静默跳过 | 设备能力差异；纯质感增强，不影响功能 |
+| 图片发送（v3.9） | 相册 URI → 沙箱压缩 → Data URL → 厂商图片字段；无真机未验证相册授权/ImageKit 压缩/大图请求体/真实视觉模型识别 | 需真机 + 视觉模型 Key；无 Key 时走文字占位不崩 |
 | 数学公式渲染（v3.7） | 本地 KaTeX Web 渲染仅用于独立公式块；Web 不可用/解析失败 3s 内降级为可复制源码，行内公式纯 ArkTS 映射 | 无真机无法验证 Web 渲染与高度自适应；数学块用 Web 属规格允许的局部例外（主列表仍纯原生） |
 
 详细登记见 [`docs/DEV_GUIDE.md`](docs/DEV_GUIDE.md) §7。

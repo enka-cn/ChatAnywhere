@@ -14,6 +14,7 @@
  * 这样 Adapter 保持纯逻辑、可被 QA 单测。
  */
 import { ConversationNode } from '@app/core_model';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   ConnectionTestResult, HttpRequestSpec, ModelProfile, ProtocolKind, RemoteModelInfo, RequestOptions, StreamEvent
 } from './interfaces/ProtocolTypes';
@@ -30,7 +31,12 @@ import { SseParser } from './SseParser';
 import { SseFrame } from './interfaces/ProviderAdapter';
 import { buildLocalTitle } from './util/TitleUtil';
 import { mapHttpStatus } from './util/ErrorText';
+import { redactRequestForLog } from './util/RequestLog';
 import { modelIdsOf, modelsUrl, parseModelsResponse } from './util/RemoteModels';
+
+/** hilog 域与标签（与其他模块保持一致：0x1A2B）。 */
+const DOMAIN: number = 0x1A2B;
+const TAG: string = 'ProtocolLayer';
 
 /** Anthropic 探测 /models 所需的版本头（官方稳定值）。 */
 const ANTHROPIC_VERSION: string = '2023-06-01';
@@ -140,6 +146,8 @@ export class ProtocolLayerImpl implements ProtocolLayer {
       return;
     }
     this.applyAuthHeaders(spec, profile, key);
+    // v3.9：请求体只打一次脱敏日志（图片 Base64 / 长 token 一律替换，便于排查"空输入"类问题）
+    this.logRequest(profile, spec);
 
     const parser: SseParser = new SseParser();
     const sink: RcpStreamSink = {
@@ -180,6 +188,22 @@ export class ProtocolLayerImpl implements ProtocolLayer {
       spec.headers.set('x-api-key', key);
     } else {
       spec.headers.set('authorization', `Bearer ${key}`);
+    }
+  }
+
+  /**
+   * 请求体脱敏日志（每轮只打一次）。
+   * 打印 protocol / model / body 长度 + 脱敏后的 JSON 结构；图片 Base64 与长 token
+   * 会被替换成 `(redacted,len=N)`，绝不会把原文与密钥写进日志。
+   */
+  private logRequest(profile: ModelProfile, spec: HttpRequestSpec): void {
+    try {
+      const bodyLength: number = spec.bodyJson === undefined || spec.bodyJson === null ? 0 : spec.bodyJson.length;
+      hilog.info(DOMAIN, TAG, 'send protocol=%{public}s model=%{public}s bodyLen=%{public}d',
+        profile.protocol, profile.modelId, bodyLength);
+      hilog.info(DOMAIN, TAG, 'send body=%{public}s', redactRequestForLog(spec.bodyJson));
+    } catch (e) {
+      // 日志失败绝不影响请求本身
     }
   }
 

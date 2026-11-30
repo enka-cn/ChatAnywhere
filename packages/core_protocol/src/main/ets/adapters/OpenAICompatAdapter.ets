@@ -203,8 +203,7 @@ export class OpenAICompatAdapter implements ProviderAdapter {
       return;
     }
     if (node.role === 'user') {
-      const text: string = this.buildUserText(node.items, profile);
-      this.appendTextMessage(messages, 'user', text);
+      this.projectUserMessage(messages, node.items, profile);
       return;
     }
     if (node.role === 'assistant') {
@@ -223,6 +222,129 @@ export class OpenAICompatAdapter implements ProviderAdapter {
         messages.push(message);
       }
     }
+  }
+
+  /**
+   * user 消息投影（v3.9）：含可下发图片时 `content` 改为 parts 数组
+   * `[{type:'text',text}, {type:'image_url', image_url:{url}}]`；
+   * 没有可用图片时保持原来的纯文本（字符串 content），以维持相邻同角色合并与端点兼容性。
+   * 图片只认 `data:image/` 或 `http(s)://`，`file://`/沙箱路径一律降级为文字占位。
+   */
+  private projectUserMessage(messages: Object[], items: CanonicalItem[], profile: ModelProfile): void {
+    let hasImage: boolean = false;
+    for (const item of items) {
+      if (item.kind === 'image' && this.imageUrlOf(item).length > 0) {
+        hasImage = true;
+        break;
+      }
+    }
+    if (!hasImage) {
+      this.appendTextMessage(messages, 'user', this.buildUserText(items, profile));
+      return;
+    }
+    const parts: Object[] = [];
+    for (const item of items) {
+      const kind: string = item.kind;
+      if (kind === 'text') {
+        const text: string = item.text === undefined ? '' : item.text;
+        if (text.length > 0) {
+          parts.push(this.textPart(text));
+        }
+      } else if (kind === 'checkpoint_summary') {
+        const text: string = item.text === undefined ? '' : item.text;
+        if (text.length > 0) {
+          parts.push(this.textPart(`[对话记忆摘要] ${text}`));
+        }
+      } else if (kind === 'image') {
+        const url: string = this.imageUrlOf(item);
+        if (url.length > 0) {
+          parts.push(this.imageUrlPart(url));
+        } else {
+          parts.push(this.textPart(this.imagePlaceholder(item)));
+        }
+      } else if (kind === 'file_ref') {
+        const mime: string = item.mimeType === undefined ? '文件' : item.mimeType;
+        parts.push(this.textPart(`[附件：${mime}]`));
+      } else if (kind === 'web_search_call' || kind === 'tool_result' || kind === 'tool_call') {
+        const fallback: string = this.fallbackText(item);
+        if (fallback.length > 0) {
+          parts.push(this.textPart(fallback));
+        }
+      }
+    }
+    if (parts.length === 0) {
+      return;
+    }
+    this.appendPartsToUserMessage(messages, parts);
+  }
+
+  /** 可下发的图片地址：`data:image/...` 或 `http(s)://`；其余（含 `file://`）返回空串。 */
+  private imageUrlOf(item: CanonicalItem): string {
+    const dataUrl: string = item.dataUrl === undefined || item.dataUrl === null ? '' : item.dataUrl.trim();
+    if (dataUrl.length === 0) {
+      return '';
+    }
+    if (dataUrl.indexOf('data:image/') === 0) {
+      return dataUrl;
+    }
+    if (dataUrl.indexOf('http://') === 0 || dataUrl.indexOf('https://') === 0) {
+      return dataUrl;
+    }
+    return '';
+  }
+
+  /** 图片无法下发时的文字占位（不暴露本地路径）。 */
+  private imagePlaceholder(item: CanonicalItem): string {
+    const mime: string = item.mimeType === undefined || item.mimeType === null ? '' : item.mimeType;
+    return mime.length > 0 ? `[图片：当前通道无法读取该图片（${mime}）]` : '[图片：当前通道无法读取该图片]';
+  }
+
+  private textPart(text: string): Record<string, Object> {
+    const part: Record<string, Object> = newObjectRecord();
+    part['type'] = 'text';
+    part['text'] = text;
+    return part;
+  }
+
+  private imageUrlPart(url: string): Record<string, Object> {
+    const imageUrl: Record<string, Object> = newObjectRecord();
+    imageUrl['url'] = url;
+    const part: Record<string, Object> = newObjectRecord();
+    part['type'] = 'image_url';
+    part['image_url'] = imageUrl;
+    return part;
+  }
+
+  /** 把 parts 合并进上一条 user 消息（字符串 content 先转数组），否则新建一条。 */
+  private appendPartsToUserMessage(messages: Object[], parts: Object[]): void {
+    const lastIndex: number = messages.length - 1;
+    if (lastIndex >= 0) {
+      const last: Record<string, Object> | null = asRecord(messages[lastIndex]);
+      if (last !== null && getStr(last, 'role', '') === 'user') {
+        const merged: Object[] = [];
+        const content: Object = last['content'];
+        if (typeof content === 'string') {
+          const prev: string = content as string;
+          if (prev.length > 0) {
+            merged.push(this.textPart(prev));
+          }
+        } else if (Array.isArray(content)) {
+          const prevParts: Object[] = content as Object[];
+          for (const one of prevParts) {
+            merged.push(one);
+          }
+        }
+        for (const one of parts) {
+          merged.push(one);
+        }
+        last['content'] = merged;
+        return;
+      }
+    }
+    const message: Record<string, Object> = newObjectRecord();
+    message['role'] = 'user';
+    message['content'] = parts;
+    messages.push(message);
   }
 
   private projectAssistant(messages: Object[], node: ConversationNode, profile: ModelProfile): void {
@@ -290,8 +412,7 @@ export class OpenAICompatAdapter implements ProviderAdapter {
         const one: string = item.text === undefined ? '' : item.text;
         piece = one.length > 0 ? `[对话记忆摘要] ${one}` : '';
       } else if (kind === 'image') {
-        const mime: string = item.mimeType === undefined ? '图片' : item.mimeType;
-        piece = `[${mime}：当前通道未上传图片数据，仅保留占位说明]`;
+        piece = this.imagePlaceholder(item);
       } else if (kind === 'file_ref') {
         const mime: string = item.mimeType === undefined ? '文件' : item.mimeType;
         piece = `[附件：${mime}]`;

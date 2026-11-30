@@ -157,6 +157,7 @@ UI 页面通过 `AppServices.get()` 拿单例，**不要**自己 new 服务、�
 | v3 采样参数互斥 | Anthropic thinking 开启或已设 temperature 时不透传 `top_p`；OpenAI 推理模型发 `reasoning_effort` 时不透传 `top_p` | 严格端点会因同时采样参数 400 |
 | v3.2 模型目录无占位模型 | `ModelCatalog` 只保留 3 条厂商预设（deepseek/anthropic/openai_compat），**不含任何具体模型 id**；模型必须经用户对真实端点「测试连接 / 拉取模型」后写入 RDB `provider_models` 并勾选启用，才会出现在顶栏与角色配置中；新发现模型默认未勾选 | 避免再次出现"假模型能选但不可用"；无模型时 UI 给中文引导 |
 | v3.2 自定义 OpenAI 兼容端点思考能力 | `supportsThinking` 按模型名启发式（gpt-5*/o1/o3/o4*/*reasoner*/*thinking*/deepseek-r* 等才 true），其余不发送 `reasoning_effort` | 非推理模型被塞 reasoning 参数会 400；启发式宁可少发 |
+| v3.9 图片发送 | 相册图先入沙箱并压缩（≤1920px、JPEG 85），运行时只在请求克隆里注入 `dataUrl`（RDB 仅存沙箱路径）；Anthropic 仅接受 base64 Data URL，DeepSeek 的 file_id 仅接受 `file-api-`；本地路径一律降级文字占位；请求日志脱敏（无 Base64/headers） | 无真机未验证相册授权/压缩/真实视觉识别；无 Key 时走文字占位 |
 | v3.7 数学公式渲染 | 独立公式块用本地 rawfile KaTeX Web 渲染（零 CDN）；Web 不可用/解析失败 3s 内降级为可复制源码；行内公式纯 ArkTS 映射不上 WebView；`render.html` 内两套文字色与 `math_inline` 资源一致（HTML 模板属资源豁免） | 无真机无法验证 Web 渲染与高度自适应；主消息列表仍为纯原生 LazyForEach 块级渲染 |
 | v3.3/3.5 线性马达触感 | 统一经 `app/HapticUtil`（`vibrate(ms)`，内部缓存总开关），跨档才触发；无振动硬件/权限被拒/异常时静默；设置「触感震动反馈」关闭后全局静音（`SettingsKeys.HAPTIC_ENABLED`，默认开启） | 不同设备马达能力不同；只作为质感增强，不影响功能 |
 | v3.2 公开仓库签名配置 | `build-profile.json5` 已脱敏（`signingConfigs: []`），本机签名材料备份在 gitignore 的 `build-profile.local.json5`；DevEco 可一键重新自动签名 | 避免把用户绝对路径/加密口令推进公开 Git |

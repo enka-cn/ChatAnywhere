@@ -7,10 +7,13 @@
  * - 流式高频事件按 32ms 帧窗口节流（由门面统一调度），结束/停止时清空活跃气泡；
  * - stop 时把已生成内容落盘（半成品不丢），错误保留中文提示 + 可重试后缀。
  */
-import { ConversationNode, cacheHitRatio as toCacheHitRatio, estimateText } from '@app/core_model';
+import {
+  ConversationNode, cacheHitRatio as toCacheHitRatio, estimateText, nodeFromJson, nodeToJson
+} from '@app/core_model';
 import {
   ModelProfile, RequestOptions, StreamCallbacks, StreamEvent, StreamHandle, StreamPayload, UsageInfo
 } from '@app/core_protocol';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { PromptAssemblyResult } from '@app/core_context';
 import { SearchTraceStep } from '../ChatRuntimeApi';
 import { RuntimeHost } from './RuntimeTypes';
@@ -22,9 +25,16 @@ import { ContextCompactor } from './ContextCompactor';
 import { StandaloneCleaner } from './StandaloneCleaner';
 import { buildAssistantNode } from './NodeFactory';
 import { toolKey } from './RuntimeUtils';
+import { ImageEncoder } from '../../util/ImageEncoder';
 
 /** 一轮提问里最多连续执行的工具轮数。 */
 const MAX_TOOL_ROUNDS: number = 4;
+
+const DOMAIN: number = 0x1A2B;
+const LOG_TAG: string = 'ChatAnyWhere/Runtime';
+
+/** 图片读取/编码失败时的统一中文前缀（由调用方显示到 errorMessage）。 */
+const IMAGE_ERROR_PREFIX: string = '图片读取失败，请重新选择图片后重试：';
 
 export class StreamTurnExecutor {
   private host: RuntimeHost;
@@ -42,6 +52,8 @@ export class StreamTurnExecutor {
   private stopRequested: boolean = false;
   /** 重新生成时 forkFrom 建好的空助手节点 id（下一轮结果 UPSERT 到它上面）。 */
   private pendingReuseNodeId: string = '';
+  /** 本轮图片编码缓存（fileId → dataUrl），工具多轮重发时避免重复读盘 + Base64。 */
+  private imageCache: Map<string, string> = new Map<string, string>();
 
   constructor(host: RuntimeHost) {
     this.host = host;
@@ -61,11 +73,13 @@ export class StreamTurnExecutor {
   resetTurn(): void {
     this.stopRequested = false;
     this.trace.reset();
+    this.imageCache = new Map<string, string>();
   }
 
   /** 只清空本轮时间轴与来源（切换/新建会话时用，不影响停止标志）。 */
   resetTrace(): void {
     this.trace.reset();
+    this.imageCache = new Map<string, string>();
   }
 
   /** 手动整理记忆（门面 compactNow 委派）。 */
@@ -137,6 +151,8 @@ export class StreamTurnExecutor {
       }
       // v3：按角色 maxTurns 裁剪历史（保留 checkpoint / system，保证记忆摘要不丢）。
       const promptPath: ConversationNode[] = this.trimByMaxTurns(path);
+      // v3.9：请求专用深拷贝 + 图片沙箱路径 → dataUrl 注入（持久化节点不受影响）。
+      const requestPath: ConversationNode[] = await this.prepareRequestPath(promptPath, round);
       const memoryBlocks: string[] = round === 1 ? await this.cleaner.run(path) : [];
       const assembled: PromptAssemblyResult = this.prompts.assembleSystemPrompt(profile, memoryBlocks);
       this.host.metrics().systemPromptTokens = estimateText(assembled.systemPrompt);
@@ -147,7 +163,7 @@ export class StreamTurnExecutor {
       this.host.notifyNow();
 
       const acc: RoundAccumulator = new RoundAccumulator();
-      const result: RoundResult = await this.streamOnce(profile, promptPath, assembled.systemPrompt, acc);
+      const result: RoundResult = await this.streamOnce(profile, requestPath, assembled.systemPrompt, acc);
       snapshot.streaming = false;
 
       if (result.stopped) {
@@ -371,6 +387,79 @@ export class StreamTurnExecutor {
   }
 
   /**
+   * v3.9：构造「请求专用」节点列表。
+   * - 用 nodeToJson → nodeFromJson 深拷贝，持久化节点保持原样（RDB 只存沙箱路径）；
+   * - 每个 image item：已有 dataUrl 保留；file-api- / data:image/ / http(s) 视为已就绪；
+   *   其余沙箱路径编码为 dataUrl；缺路径或编码失败 → 抛中文错误中止本轮（绝不发非法 file://）。
+   */
+  private async prepareRequestPath(nodes: ConversationNode[], round: number): Promise<ConversationNode[]> {
+    const out: ConversationNode[] = [];
+    for (const node of nodes) {
+      const cloned: ConversationNode | null = nodeFromJson(nodeToJson(node));
+      if (cloned === null) {
+        if (hasImageItem(node)) {
+          throw new Error(`${IMAGE_ERROR_PREFIX}图片消息数据损坏`);
+        }
+        out.push(node);
+        continue;
+      }
+      for (const item of cloned.items) {
+        if (item.kind !== 'image') {
+          continue;
+        }
+        if (item.dataUrl !== undefined && item.dataUrl.length > 0) {
+          continue;
+        }
+        const fileId: string = item.fileId === undefined ? '' : item.fileId;
+        if (fileId.length === 0) {
+          throw new Error(`${IMAGE_ERROR_PREFIX}图片缺少本地文件路径`);
+        }
+        if (fileId.startsWith('file-api-') || fileId.startsWith('data:image/') || fileId.startsWith('http')) {
+          continue;
+        }
+        const cached: string | undefined = this.imageCache.get(fileId);
+        if (cached !== undefined && cached.length > 0) {
+          item.dataUrl = cached;
+          continue;
+        }
+        try {
+          const dataUrl: string = await ImageEncoder.toDataUrl(fileId);
+          item.dataUrl = dataUrl;
+          this.imageCache.set(fileId, dataUrl);
+        } catch (e) {
+          throw new Error(`${IMAGE_ERROR_PREFIX}${(e as Error).message}`);
+        }
+      }
+      out.push(cloned);
+    }
+    this.logRequestStructure(out, round);
+    return out;
+  }
+
+  /** 发包前的脱敏结构日志：只打 role / kind / 文本长度 / dataUrl 长度，绝不打 Base64 原文。 */
+  private logRequestStructure(nodes: ConversationNode[], round: number): void {
+    hilog.info(DOMAIN, LOG_TAG, 'send round=%{public}d path.length=%{public}d', round, nodes.length);
+    for (let i = 0; i < nodes.length; i++) {
+      const node: ConversationNode = nodes[i];
+      const kinds: string[] = [];
+      let textLen: number = 0;
+      let imageNote: string = '';
+      for (const item of node.items) {
+        kinds.push(item.kind);
+        if (item.text !== undefined) {
+          textLen += item.text.length;
+        }
+        if (item.kind === 'image') {
+          const dataLen: number = item.dataUrl === undefined ? 0 : item.dataUrl.length;
+          imageNote += dataLen > 0 ? ` image(dataUrl.len=${dataLen})` : ' image(dataUrl=none)';
+        }
+      }
+      hilog.info(DOMAIN, LOG_TAG, '  [%{public}d] role=%{public}s items=%{public}s text.len=%{public}d%{public}s',
+        i, node.role, kinds.join(','), textLen, imageNote);
+    }
+  }
+
+  /**
    * v3：按角色 maxTurns 裁剪历史投影。
    * 保留最近 maxTurns 个「用户提问」及其之后的节点；system 与 checkpoint_summary 永不裁剪。
    */
@@ -421,6 +510,16 @@ export class StreamTurnExecutor {
 function hasCheckpointItem(node: ConversationNode): boolean {
   for (const item of node.items) {
     if (item.kind === 'checkpoint_summary') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 节点是否含图片 item（深拷贝失败时用于决定是否必须中止）。 */
+function hasImageItem(node: ConversationNode): boolean {
+  for (const item of node.items) {
+    if (item.kind === 'image') {
       return true;
     }
   }

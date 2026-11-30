@@ -1457,3 +1457,124 @@ warnings 仍为 `ArkTS:WARN Function may throw exceptions.`（平台 API 建议�
 - **契约**：`InlineMath`/`MarkdownParser` 改动已登记；颜色仍 64 键；packages 未变；`ChatRuntimeApi`/`ChatRuntime` 未动；main_pages 4 页。
 - **缺陷**：本轮**未发现需要修复的缺陷**。
 - **残余**：真机 Span/KaTeX 实际观感与真实模型 LaTeX 多样性仍需按 §21.7 冒烟；无真机前不得宣布 v3.8 行内公式修复闭环达成。
+
+---
+
+## 22. v3.9 图片发送链路修复验收（沙箱编码 / dataUrl 注入 / 三厂商投影）
+
+> 验收人：`qa-verify`；数据快照：构建 2026-11-30 11:41:42–11:42:30；用例 2026-11-30 11:41:32（Asia/Shanghai）。
+> 范围（task-47/48/49）：修复「发图后服务端收到空输入」三断层 —— ① 相册 `file://media/...` 直接当 file_id；② 运行时未注入 dataUrl/非法引用未中止；③ 三厂商图片投影缺失 + 日志可能泄露 Base64。
+> **验证前提不变**：无真机联调（无设备 / 无 API Key）；验证 = ArkTS 编译期类型检查 + Node 直跑 prepare 纯逻辑 + v3.9 静态断言 + 代码审查。
+> 构建配置两态：工作区本机签名（`skip-worktree` 隐藏）/ 仓库 HEAD 脱敏（`signingConfigs: []`）。
+
+### 22.1 改动面（git 工作区）
+
+v3.9 应用范围 = 新增 2 个文件 + 修改 7 个既有文件：
+
+| 文件 | 变化 |
+| --- | --- |
+| `chat/util/ImageEncoder.ets`（新增，138 非空） | `importToSandbox(uri, context)`：fileIo 读相册 → ImageKit `createImageSource/createPixelMap` 最长边 ≤**1920** 等比缩放 → `packToData` JPEG **q85** → 写沙箱 `filesDir/attachments/img_*.jpg`；`toDataUrl(path)`：`Base64Helper` → `data:image/jpeg;base64,...`；`stripScheme` |
+| `core_protocol/util/RequestLog.ets`（新增，102 非空） | `redactRequestForLog`：`data:image/...`（≥120 字符）与 ≥300 连续 Base64/长 token → `(redacted,len=N)`；≤4000 截断 `…(truncated,total=N)`；保留 JSON 结构 |
+| `ChatPage.ets`（修改，1813 非空） | `pickImages` 逐张 `ImageEncoder.importToSandbox` → `addAttachment(sandboxPath,'image')`；单张失败中文 toast 提示、不加入、不中断其它；mimeType 固定 `image/jpeg`；`file://media/...` 不再进 AttachmentRef |
+| `StreamTurnExecutor.ets`（修改，495 非空） | `prepareRequestPath` 用 `nodeFromJson(nodeToJson(node))` 克隆请求专用节点；image item 无合法引用时 `ImageEncoder.toDataUrl` 注入 `dataUrl`；`file-api-`/`data:image/`/`http(s)` 原样；缺路径/编码失败抛「图片读取失败，请重新选择图片后重试：…」**中止发包**；同轮工具循环 `imageCache` 按 fileId 复用；发包前 `logRequestStructure()` 仅打 role/items/text.len/dataUrl.len |
+| `adapters/DeepSeekResponsesAdapter.ets`（修改，597 非空） | 视觉判定 `modelId.toLowerCase().indexOf('flash')`；`file-api-`→`file_id`、`data:image/`/`http(s)`→`image_url`；`file://`→文字占位；同条 `input_text` 始终保留 |
+| `adapters/OpenAICompatAdapter.ets`（修改，522 非空） | user content parts（text + `image_url.url`） |
+| `adapters/AnthropicAdapter.ets`（修改，397 非空） | `{type:'image', source:{type:'base64', media_type, data:<raw>}}`（去前缀） |
+| `ProtocolLayerFactory.ets`（修改，368 非空） | `send` 发包日志 `body=` 走 `redactRequestForLog`（脱敏，≤4000） |
+| `core_model/ModelTypes.ets`（修改，124 非空） | `CanonicalItem.dataUrl?` 临时字段（**不落库**） |
+| `core_protocol/Index.ets` | 导出 `redactRequestForLog` |
+
+### 22.2 构建矩阵（工作区本机签名态触发 unsigned 回退；仓库态脱敏）
+
+| 目标 | 结果 | 开始时间 | 日志 | 备注 |
+| --- | --- | --- | --- | --- |
+| `core_model` | **BUILD-OK** | 11:41:42 | `build-logs/core_model-20261130-114143.log` | 0 error / 30 warning |
+| `core_protocol` | **BUILD-OK** | 11:41:54 | `build-logs/core_protocol-20261130-114154.log` | 0 error / 32 warning |
+| `core_context` | **BUILD-OK** | 11:42:05 | `build-logs/core_context-20261130-114205.log` | 0 error / 30 warning |
+| `core_plugin` | **BUILD-OK** | 11:42:16 | `build-logs/core_plugin-20261130-114216.log` | 0 error / 33 warning |
+| `chat`（entry HAP，含全部 HAR） | **BUILD-OK [unsigned verification]** | 11:42:29 | `build-logs/all-20261130-114230-unsigned.log` | 0 error / 30 warning；工作区本机签名报 `11014003` → 临时跳过签名重试并恢复 |
+
+| 构建配置两态 | 证据 |
+| --- | --- |
+| 工作区（本机签名） | `build-profile.json5` SHA256 构建前 = 后 = `0259B43A…35C665`（2448B）；`skip-worktree` 隐藏，不提交 |
+| 仓库 HEAD（公开脱敏） | `git show HEAD:build-profile.json5`：`signingConfigs: []`、无 certpath/keyPassword/storePassword/用户路径、product 保留 default 绑定 |
+| 本机材料备份 | `build-profile.local.json5` 存在且被 `.gitignore` 忽略 |
+
+warnings 仍为 `ArkTS:WARN Function may throw exceptions.`（平台 API 建议提示），0 error。
+
+### 22.3 用例统计（最终）
+
+| 指标 | 值 |
+| --- | --- |
+| 运行时间 | **2026-11-30 11:41:32** |
+| 用例文件 | **40 个** |
+| 断言级用例 | **554 条** |
+| 通过 / 失败 / 跳过 | **554 / 0 / 0** |
+| 结果 | `RESULT: PASS`（`run.ps1` 退出码 0） |
+| prepare 产物 | 拷贝 54 个纯逻辑文件（新增 `RequestLog.ets`）；跳过 5；未命中 1；0 告警 |
+
+新增用例（测试侧）：
+- **新增 `49-image-parts`**（11 用例）：DeepSeek dataUrl→`input_image/image_url`（无 `file://`）、`file-api-`→`file_id`、`file://media` 降级文字占位且 text 保留、视觉判定大小写不敏感（非 flash 仍降级）；OpenAI user parts `image_url.url`、`file://` 降级；Anthropic `source.type=base64` + `data=AAAA` + `media_type`、`file://` 降级；`redactRequestForLog` 大 Base64/长 token 脱敏、保留 `input_image`、4000 截断、空串/普通 JSON 不抛错。
+- **新增 `98-design-v39-static`**（8 用例）：ImageEncoder 关键字、ChatPage pickImages、CanonicalItem.dataUrl/NodeFactory fileId、StreamTurnExecutor 克隆/注入/中止/脱敏日志、三厂商字段、RequestLog 被 ProtocolLayerFactory 调用、64 键不变、纪律。
+
+### 22.4 三大断层修复证据
+
+| 断层 | 证据 |
+| --- | --- |
+| ① 相册 URI 直接当 file_id（服务端空输入） | `ImageEncoder.ets`：`MAX_EDGE=1920`(:19)、`JPEG_QUALITY=85`(:21)、`importToSandbox`(:30) 内 `createImageSource`(:46)/`createPixelMap`(:61)/`packToData`(:67,:69 quality)/`toDataUrl`(:104) 内 `Base64Helper`(:117)/`stripScheme`(:133)；`ChatPage.ets` pickImages(:708) 内 `ImageEncoder.importToSandbox(`(:722) → `addAttachment(sandboxPath,'image')`(:723)，失败 toast；`NodeFactory` 只存 `fileId: ref.uri`（沙箱路径），`CanonicalItem.dataUrl?` 标注不落库 |
+| ② 运行时未注入 dataUrl / 非法引用未中止 | `StreamTurnExecutor.ets`：`nodeFromJson(nodeToJson(`(:398) 克隆、`ImageEncoder.toDataUrl(`(:426) 注入、`imageCache`(:56/:428) 复用、`图片读取失败` 前缀(:37) 抛错中止；`logRequestStructure`(:440) 仅打 `role=/items=/text.len=/dataUrl.len=`，不打 Base64 |
+| ③ 三厂商图片投影缺失 + 日志泄露 | DeepSeek：`toLowerCase().indexOf('flash')` + `file-api-` + `input_image`/`image_url`（:466–:485）且同条 input_text 保留；OpenAI：`image_url` part + `imageUrlPart`；Anthropic：`imageBlock`(:275) `source.type='base64'`/`media_type`/raw data；`RequestLog.redactRequestForLog`(:96) 由 `ProtocolLayerFactory.send`(:204) 调用 |
+| 颜色 | base/dark 各 **64 键**不变（v3.9 指纹 `AE4D60A8BE1785EC`/`BC0DE5AECC39373E`，本任务不应改色） |
+
+Node 直跑 prepared adapters 的实测请求体（`49` 断言）：
+- DeepSeek：`{"type":"input_image","image_url":"data:image/jpeg;base64,AAAA"}`；`file-api-123` → `{"type":"input_image","file_id":"file-api-123"}`；`file://media` → 两个 `input_text`（原文 + 占位）且无 `file://`；
+- OpenAI：`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAAA"}}` 与 text part 并存；
+- Anthropic：`{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"AAAA"}}`；
+- 脱敏：`"(redacted,len=523)"`，保留 `input_image` 结构。
+
+### 22.5 静态断言总览
+
+| 文件 | 结果 | 覆盖 |
+| --- | --- | --- |
+| `98-design-v39-static` | **8/8 PASS** | 沙箱编码/入附件/dataUrl 契约/运行时注入中止/三厂商/脱敏日志/64 键/纪律 |
+| `97`–`90` | **11 + 6 + 6 + 6 + 6 + 11 + 15 + 11 PASS** | v3.7/v3.8 与既有设计/重构门禁全部保持 |
+| 合计 | **80/80 PASS** | — |
+
+### 22.6 契约 / 回归
+
+| 项 | 证据 |
+| --- | --- |
+| 新增/改动文件（已登记） | `ImageEncoder.ets` 11:33:09 `848CB04ADE255E54`；`RequestLog.ets` 11:34:58 `DCF5806E8DF6CC1C`；`ChatPage.ets` 11:34:23 `2E76E051B7811F8D`；`StreamTurnExecutor.ets` 11:36:19 `A8EB9CB40D5069B9`；DeepSeek adapter `E90B8F02F82279C5`、OpenAI adapter `81768019B097CEAF`、Anthropic adapter `5B4F7060D31FA4BD`；`ProtocolLayerFactory.ets` `484AB9FADEE39F6E`；`ModelTypes.ets` `37FF222DCDC73FDB` |
+| 颜色 | base `AE4D60A8BE1785EC` / dark `BC0DE5AECC39373E`，仍 **64 键**一致（v3.9 无新增色键） |
+| `packages/*` 本轮变更 | core_model `ModelTypes.ets`（dataUrl 字段，不落库）、core_protocol `Index.ets`/adapters/ProtocolLayerFactory/util/RequestLog；core_context/core_plugin mtime 未变 |
+| 未改动 | `ChatRuntimeApi.ets` 仍 `BBEC5EB0320C5919`（11-20 17:38:13）；`main_pages` 4 页；`ChatRuntime` 非空 338 / `SessionController` 409（≤500）；`StreamTurnExecutor` 非空 **495**（≤500，距上限 5 行） |
+| 跨轮回归 | R1→v3.8 全量保持绿（554/554）；v3.8 行内公式/v3.7 渲染/64 键断言无回归 |
+
+### 22.7 未覆盖项与风险
+
+| # | 风险/未覆盖 | 说明 |
+| --- | --- | --- |
+| 1 | **无真机联调仍成立** | 相册授权/选择器、ImageKit 真实压缩（≤1920/q85）、大图 Base64 请求体大小/内存、真实视觉模型识别、失败中止提示与 chip 显示均未设备验证 |
+| 2 | **无 API Key** | 真实图片端到端（选图→发送→服务端收到 input_text+input_image→模型描述图片）未联调；适配器投影只用合成 item 验证 |
+| 3 | `file://` 降级路径 | 纯逻辑已断言不出现 `file://` 且保留 text；真机上相册 URI 进入 importToSandbox 的实际行为（权限/文件大小）未验证 |
+| 4 | 构建配置两态 | 工作区本机签名 CLI 报 `11014003`（走 unsigned 回退）；仓库 HEAD 已脱敏但**未产出可安装签名包** |
+| 5 | 行数余量 | `StreamTurnExecutor` 非空 495，距 500 上限仅 5 行；后续新增逻辑需先拆分 |
+| 6 | 咨询类 warning | 模块重编译 30–33 条 `Function may throw exceptions`，0 error |
+| 7 | 静态门禁基线 | ImageEncoder 关键字/日志字段/64 键为当前基线，后续重构需同步更新 |
+
+**建议真机冒烟清单（v3.9 重点）**：
+1. **选图与压缩**：折叠/展开态点「图片」→ 相册授权 → 选 1-3 张 → chip 显示、异步压缩不卡 UI；选大图（>5MB/超大尺寸）确认最长边 ≤1920、JPEG q85、请求体不超限。
+2. **图片+文字**：输入文字并发图 → 抓包/服务端日志确认同条 user 同时收到 `input_text` 与 `input_image(image_url)`（DeepSeek）/ `image_url` part（OpenAI）/ `image` base64 source（Anthropic），且无 `file://`、无空输入。
+3. **模型识别**：用视觉模型（如 DeepSeek Flash 系列）提问图片内容 → 模型正确描述；非视觉模型发图确认降级为文字占位而非 400/空输入。
+4. **失败中止**：发送前删除沙箱图片文件（或清理缓存）→ 发送应弹「图片读取失败，请重新选择图片后重试：…」并中止，不发出半截请求；单张失败不影响其它已选图片。
+5. **日志安全**：抓 hilog 确认 `send body=` 与 `logRequestStructure` 无 Base64 原文/API Key，长 token 显示 `(redacted,len=N)`。
+6. **回归**：纯文字对话、Markdown/代码块/公式渲染、抽屉/模型胶囊/震动开关/记忆卡等 v3–v3.8 功能无回归。
+
+### 22.8 结论
+
+- **构建**：最终快照（11:41:42–11:42:30）5/5 BUILD-OK，0 error；工作区本机签名触发 unsigned 回退且恢复无损（工作区 SHA256 前后一致 `0259B43A…`），仓库 HEAD 已脱敏（`signingConfigs: []`）。
+- **用例**：**40 文件 / 554 断言全绿**（0 失败 / 0 跳过）；prepare 54 拷贝/0 告警；新增 2 个用例文件（19 条断言）。
+- **v3.9 三断层修复**均有证据：沙箱导入（1920/q85/Base64Helper/attachments）、运行时 `nodeToJson/nodeFromJson` 克隆 + toDataUrl 注入 + 失败中止 + imageCache 复用 + 脱敏结构日志、三厂商投影（DeepSeek/OpenAI/Anthropic）均无 `file://` 且同条 text 保留；`RequestLog` 统一脱敏经 Node 直跑验证。
+- **契约**：`ImageEncoder`/`RequestLog` 新增，adapters/ProtocolLayerFactory/ModelTypes 改动已登记；颜色仍 64 键；`ChatRuntimeApi`/`ChatRuntime` 未动；main_pages 4 页。
+- **缺陷**：本轮**未发现需要修复的缺陷**；提醒 `StreamTurnExecutor` 非空 495，距 500 上限仅 5 行。
+- **残余**：真机相册授权/压缩/大图请求体/真实视觉识别与图片端到端仍需按 §22.7 冒烟；无真机前不得宣布 v3.9 图片发送闭环达成。

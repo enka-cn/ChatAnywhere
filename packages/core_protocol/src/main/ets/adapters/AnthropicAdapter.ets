@@ -7,7 +7,8 @@
  * - `system` 提示词走顶层 `system` 字段；
  * - messages 必须 user/assistant 交替 → 相邻同角色消息合并（工具结果也是 user 消息）；
  * - 思维链回传必须带 `signature`（没有签名的 thinking 块会被拒绝，直接丢弃）；
- * - 图片/文件当前只有 fileId、没有 base64 → 降级为文字占位（不猜上传协议）；
+ * - 图片（v3.9）：运行时注入的 `dataUrl`（`data:image/...;base64,`）投影为
+ *   `{type:'image', source:{type:'base64', media_type, data}}`；无 dataUrl / `file://` 路径 → 文字占位；
  * - 异构厂商的 `web_search_call` 用 `fallbackSummary` 降级成文本；
  * - `webMode=server_managed`（DeepSeek 原厂托管）对 Anthropic 不适用，由 core_plugin 轨道 B 负责。
  */
@@ -249,14 +250,70 @@ export class AnthropicAdapter implements ProviderAdapter {
           parts.push(this.textBlock(fallback));
         }
       } else if (kind === 'image') {
-        const mime: string = item.mimeType === undefined ? '图片' : item.mimeType;
-        parts.push(this.textBlock(`[${mime}：当前通道未上传图片数据，仅保留占位说明]`));
+        // v3.9：user 消息里的图片按 base64 source 下发；assistant 消息不支持图片 → 文字占位
+        const block: Object | null = node.role === 'assistant' ? null : this.imageBlock(item);
+        if (block !== null) {
+          parts.push(block);
+        } else {
+          parts.push(this.textBlock(this.imagePlaceholder(item)));
+        }
       } else if (kind === 'file_ref') {
         const mime: string = item.mimeType === undefined ? '文件' : item.mimeType;
         parts.push(this.textBlock(`[附件：${mime}]`));
       }
     }
     return parts;
+  }
+
+  /**
+   * 图片块（v3.9）：Anthropic Messages 的 image source 只接受 base64 或 URL。
+   * 这里只处理运行时临时注入的 `data:image/...;base64,...`：
+   * `{ type:'image', source:{ type:'base64', media_type:<按前缀解析>, data:<纯 base64> } }`。
+   * `file://` / 沙箱路径 / 非 base64 Data URL 一律返回 null（调用方降级为文字占位），
+   * 避免把非法 source 发给服务端导致 400 或"空输入"。
+   */
+  private imageBlock(item: CanonicalItem): Object | null {
+    const dataUrl: string = item.dataUrl === undefined || item.dataUrl === null ? '' : item.dataUrl.trim();
+    if (dataUrl.indexOf('data:image/') !== 0) {
+      return null;
+    }
+    const comma: number = dataUrl.indexOf(',');
+    if (comma < 0) {
+      return null;
+    }
+    const header: string = dataUrl.substring(0, comma);
+    if (header.indexOf(';base64') < 0) {
+      return null;
+    }
+    const raw: string = dataUrl.substring(comma + 1).trim();
+    if (raw.length === 0) {
+      return null;
+    }
+    const source: Record<string, Object> = newObjectRecord();
+    source['type'] = 'base64';
+    source['media_type'] = this.mediaTypeOf(header);
+    source['data'] = raw;
+    const block: Record<string, Object> = newObjectRecord();
+    block['type'] = 'image';
+    block['source'] = source;
+    return block;
+  }
+
+  /** 从 `data:image/<subtype>;base64` 解析 media_type；未知/非法回落 image/jpeg。 */
+  private mediaTypeOf(header: string): string {
+    const semicolon: number = header.indexOf(';');
+    const rawType: string = semicolon > 5 ? header.substring(5, semicolon) : 'image/jpeg';
+    const type: string = rawType.toLowerCase();
+    if (type === 'image/png' || type === 'image/webp' || type === 'image/gif' || type === 'image/jpeg') {
+      return type;
+    }
+    return 'image/jpeg';
+  }
+
+  /** 图片无法下发时的文字占位（不暴露本地路径）。 */
+  private imagePlaceholder(item: CanonicalItem): string {
+    const mime: string = item.mimeType === undefined || item.mimeType === null ? '' : item.mimeType;
+    return mime.length > 0 ? `[图片：当前通道无法读取该图片（${mime}）]` : '[图片：当前通道无法读取该图片]';
   }
 
   private textBlock(text: string): Record<string, Object> {
