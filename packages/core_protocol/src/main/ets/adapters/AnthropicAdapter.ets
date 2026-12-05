@@ -259,7 +259,8 @@ export class AnthropicAdapter implements ProviderAdapter {
         }
       } else if (kind === 'file_ref') {
         const mime: string = item.mimeType === undefined ? '文件' : item.mimeType;
-        parts.push(this.textBlock(`[附件：${mime}]`));
+        const pdf = node.role === 'user' ? this.pdfBlock(item) : null;
+        parts.push(pdf ?? this.textBlock(`[附件：${mime}，未附带内容]`));
       }
     }
     return parts;
@@ -289,12 +290,25 @@ export class AnthropicAdapter implements ProviderAdapter {
     if (raw.length === 0) {
       return null;
     }
+    return this.base64Block('image', this.mediaTypeOf(header), raw);
+  }
+
+  private pdfBlock(item: CanonicalItem): Object | null {
+    const prefix: string = 'data:application/pdf;base64,';
+    const dataUrl: string = item.dataUrl ?? '';
+    if (item.mimeType !== 'application/pdf' || !dataUrl.startsWith(prefix) || dataUrl.length <= prefix.length) {
+      return null;
+    }
+    return this.base64Block('document', 'application/pdf', dataUrl.substring(prefix.length));
+  }
+
+  private base64Block(type: string, mimeType: string, raw: string): Object {
     const source: Record<string, Object> = newObjectRecord();
     source['type'] = 'base64';
-    source['media_type'] = this.mediaTypeOf(header);
+    source['media_type'] = mimeType;
     source['data'] = raw;
     const block: Record<string, Object> = newObjectRecord();
-    block['type'] = 'image';
+    block['type'] = type;
     block['source'] = source;
     return block;
   }

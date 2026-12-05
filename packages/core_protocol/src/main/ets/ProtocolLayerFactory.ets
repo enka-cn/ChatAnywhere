@@ -16,7 +16,7 @@
 import { ConversationNode } from '@app/core_model';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
-  ConnectionTestResult, HttpRequestSpec, ModelProfile, ProtocolKind, RemoteModelInfo, RequestOptions, StreamEvent
+  ConnectionTestResult, HttpRequestSpec, ModelProfile, ProtocolKind, RemoteModelInfo, RequestOptions, StreamEvent, StreamPayload
 } from './interfaces/ProtocolTypes';
 import { ProviderAdapter } from './interfaces/ProviderAdapter';
 import {
@@ -31,7 +31,6 @@ import { SseParser } from './SseParser';
 import { SseFrame } from './interfaces/ProviderAdapter';
 import { buildLocalTitle } from './util/TitleUtil';
 import { mapHttpStatus } from './util/ErrorText';
-import { redactRequestForLog } from './util/RequestLog';
 import { modelIdsOf, modelsUrl, parseModelsResponse } from './util/RemoteModels';
 
 /** hilog 域与标签（与其他模块保持一致：0x1A2B）。 */
@@ -146,27 +145,47 @@ export class ProtocolLayerImpl implements ProtocolLayer {
       return;
     }
     this.applyAuthHeaders(spec, profile, key);
-    // v3.9：请求体只打一次脱敏日志（图片 Base64 / 长 token 一律替换，便于排查"空输入"类问题）
-    this.logRequest(profile, spec);
-
+    const startedAt = Date.now();
+    const bodyLength = (spec.bodyJson ?? '').length;
     const parser: SseParser = new SseParser();
+    let completed = false;
+    let failure: StreamPayload | null = null;
+    const receive = (event: StreamEvent): void => {
+      if (event.type === 'completed') {
+        if (completed) {
+          return;
+        }
+        completed = true;
+      }
+      if (event.type === 'error') {
+        failure = event.payload;
+      }
+      callbacks.onEvent(event);
+    };
+    const fail = (message: string, code: string, retriable: boolean): void => {
+      this.logSend(profile.protocol, bodyLength, startedAt, code);
+      callbacks.onError(message, code, retriable);
+    };
     const sink: RcpStreamSink = {
       onText: (text: string): void => {
-        const frames: SseFrame[] = parser.feed(text);
-        this.dispatchFrames(frames, adapter, callbacks);
+        this.dispatchFrames(parser.feed(text), adapter, receive);
       },
       onEnd: (): void => {
-        const rest: SseFrame[] = parser.flush();
-        this.dispatchFrames(rest, adapter, callbacks);
-        callbacks.onDone();
+        this.dispatchFrames(parser.flush(), adapter, receive);
+        const error = failure;
+        if (error !== null) {
+          fail(error.message ?? '模型返回了错误', error.errorCode ?? 'server_error', error.retriable === true);
+        } else if (!completed) {
+          fail('连接提前结束，这次回答未完成', 'stream_interrupted', true);
+        } else {
+          this.logSend(profile.protocol, bodyLength, startedAt, 'ok');
+          callbacks.onDone();
+        }
       },
-      onError: (message: string, errorCode: string, retriable: boolean): void => {
-        callbacks.onError(message, errorCode, retriable);
-      },
+      onError: fail,
       onCancel: (): void => {
-        // 用户主动停止：保留已生成内容，按正常结束收尾。
-        const rest: SseFrame[] = parser.flush();
-        this.dispatchFrames(rest, adapter, callbacks);
+        this.dispatchFrames(parser.flush(), adapter, receive);
+        this.logSend(profile.protocol, bodyLength, startedAt, 'canceled');
         callbacks.onDone();
       }
     };
@@ -191,24 +210,20 @@ export class ProtocolLayerImpl implements ProtocolLayer {
     }
   }
 
-  /**
-   * 请求体脱敏日志（每轮只打一次）。
-   * 打印 protocol / model / body 长度 + 脱敏后的 JSON 结构；图片 Base64 与长 token
-   * 会被替换成 `(redacted,len=N)`，绝不会把原文与密钥写进日志。
-   */
-  private logRequest(profile: ModelProfile, spec: HttpRequestSpec): void {
+  /** 记录固定字段，服务端自定义错误码统一归为 server_error。 */
+  private logSend(protocol: ProtocolKind, bodyLength: number, startedAt: number, code: string): void {
+    const known = ['ok', 'canceled', 'stream_interrupted', 'timeout', 'network_error', 'max_tokens', 'incomplete'];
+    const logCode = known.includes(code) || /^http_[1-5][0-9]{2}$/.test(code) ? code : 'server_error';
     try {
-      const bodyLength: number = spec.bodyJson === undefined || spec.bodyJson === null ? 0 : spec.bodyJson.length;
-      hilog.info(DOMAIN, TAG, 'send protocol=%{public}s model=%{public}s bodyLen=%{public}d',
-        profile.protocol, profile.modelId, bodyLength);
-      hilog.info(DOMAIN, TAG, 'send body=%{public}s', redactRequestForLog(spec.bodyJson));
+      hilog.info(DOMAIN, TAG, 'send protocol=%{public}s bodyLen=%{public}d elapsedMs=%{public}d status=%{public}s',
+        protocol, bodyLength, Date.now() - startedAt, logCode);
     } catch (e) {
-      // 日志失败绝不影响请求本身
+      // 日志接口异常不影响请求收尾。
     }
   }
 
   /** SSE 帧 → 厂商事件 → 统一事件（单帧解析失败不影响整条流）。 */
-  private dispatchFrames(frames: SseFrame[], adapter: ProviderAdapter, callbacks: StreamCallbacks): void {
+  private dispatchFrames(frames: SseFrame[], adapter: ProviderAdapter, onEvent: (event: StreamEvent) => void): void {
     for (const frame of frames) {
       let events: StreamEvent[] = [];
       try {
@@ -219,7 +234,7 @@ export class ProtocolLayerImpl implements ProtocolLayer {
       }
       for (const event of events) {
         try {
-          callbacks.onEvent(event);
+          onEvent(event);
         } catch (e) {
           // UI 回调异常不能影响网络流
         }

@@ -2,9 +2,10 @@
  * 会话侧栏 / 折叠态会话抽屉（v3.1：全居中 IconBtn + 精致底部三入口卡片）。
  */
 import { SymbolGlyphModifier } from '@kit.ArkUI';
-import { SessionMeta } from '@app/core_model';
+import { SearchHit, SessionMeta } from '@app/core_model';
 import { Icons, Layout, Theme } from '../app/Theme';
 import { IconBtn } from './IconBtn';
+import { getChatRuntimeConcrete } from '../model/RuntimeHolder';
 
 const NAV_CREATOR: number = 0;
 const NAV_SKILLS: number = 1;
@@ -32,6 +33,9 @@ export struct SessionDrawer {
   @Prop sessions: SessionMeta[] = [];
   @Prop currentSessionId: string = '';
   @Prop folded: boolean = false;
+  @Prop hasMore: boolean = false;
+  onMore: () => void = () => {};
+  onHit: (hit: SearchHit) => void = (hit: SearchHit) => {};
   onNewChat: () => void = () => {
   };
   onOpen: (sessionId: string) => void = (sessionId: string) => {
@@ -48,6 +52,14 @@ export struct SessionDrawer {
   };
 
   @State private query: string = '';
+  @State private matchingTitles: SessionMeta[] = [];
+  @State private matchingMessages: SearchHit[] = [];
+  @State private searchPending: boolean = false;
+  @State private searchError: string = '';
+  @State private moreSearch: boolean = false;
+  private searchTimer: number = -1;
+  private searchRevision: number = 0;
+  private searchLimit: number = 20;
   @State private renamingId: string = '';
   @State private renameText: string = '';
   @State private menuSessionId: string = '';
@@ -64,18 +76,57 @@ export struct SessionDrawer {
     .scale({ x: 1, y: 1 })
   }
 
-  private filtered(): SessionMeta[] {
-    const q: string = this.query.trim().toLowerCase();
-    if (q.length === 0) {
-      return this.sessions;
+  aboutToDisappear(): void {
+    this.searchRevision++;
+    clearTimeout(this.searchTimer);
+  }
+
+  private updateSearch(value: string): void {
+    this.query = value;
+    const query = value.trim();
+    const revision = ++this.searchRevision;
+    clearTimeout(this.searchTimer);
+    this.searchLimit = 20;
+    this.matchingTitles = [];
+    this.matchingMessages = [];
+    this.searchError = '';
+    this.moreSearch = false;
+    this.searchPending = query.length > 0;
+    if (this.searchPending) {
+      this.searchTimer = setTimeout(() => this.search(query, revision), 250);
     }
-    const out: SessionMeta[] = [];
-    for (const one of this.sessions) {
-      if (one.title.toLowerCase().indexOf(q) >= 0) {
-        out.push(one);
+  }
+
+  private async search(query: string, revision: number): Promise<void> {
+    const runtime = getChatRuntimeConcrete();
+    this.searchPending = true;
+    this.searchError = '';
+    try {
+      const titles = await runtime.listSessions(this.searchLimit + 1, 0, query);
+      const messages = await runtime.searchHistory(query, this.searchLimit + 1);
+      if (this.searchRevision === revision) {
+        this.moreSearch = titles.length > this.searchLimit || messages.length > this.searchLimit;
+        this.matchingTitles = titles.slice(0, this.searchLimit);
+        this.matchingMessages = messages.slice(0, this.searchLimit);
+      }
+    } catch (e) {
+      if (this.searchRevision === revision) {
+        this.searchError = '搜索失败，请稍后重试';
+      }
+    } finally {
+      if (this.searchRevision === revision) {
+        this.searchPending = false;
       }
     }
-    return out;
+  }
+
+  private messageHitTime(timestamp: number): string {
+    if (timestamp <= 0) {
+      return '';
+    }
+    const date = new Date(timestamp);
+    const minute = date.getMinutes().toString().padStart(2, '0');
+    return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} ${date.getHours()}:${minute}`;
   }
 
   private beginRename(session: SessionMeta): void {
@@ -153,6 +204,7 @@ export struct SessionDrawer {
             .layoutWeight(1)
           IconBtn({
             icon: Icons.close,
+            actionName: '关闭对话列表',
             iconSize: Layout.iconM,
             iconColor: Theme.iconSecondary,
             btnSize: 34,
@@ -180,6 +232,8 @@ export struct SessionDrawer {
         .borderRadius(Layout.radiusM)
         .backgroundColor(Theme.brand)
         .stateStyles({ pressed: this.tilePressed, normal: this.tileNormal })
+        .accessibilityText('新建对话')
+        .accessibilityRole(AccessibilityRoleType.BUTTON)
         .onClick(() => {
           this.onNewChat();
         })
@@ -201,12 +255,15 @@ export struct SessionDrawer {
         .borderRadius(Layout.radiusM)
         .backgroundColor(Theme.brand)
         .stateStyles({ pressed: this.tilePressed, normal: this.tileNormal })
+        .accessibilityText('新建对话')
+        .accessibilityRole(AccessibilityRoleType.BUTTON)
         .onClick(() => {
           this.onNewChat();
         })
 
         IconBtn({
           icon: Icons.panelClose,
+          actionName: '收起对话列表',
           iconSize: Layout.iconM,
           iconColor: Theme.iconSecondary,
           btnSize: 38,
@@ -226,9 +283,9 @@ export struct SessionDrawer {
   searchBox() {
     Row({ space: 8 }) {
       SymbolGlyph(Icons.search).fontSize(Layout.iconS).fontColor([Theme.textTertiary])
-      TextInput({ text: this.query, placeholder: '搜索对话' })
+      TextInput({ text: this.query, placeholder: '搜索标题或消息正文' })
         .onChange((value: string) => {
-          this.query = value;
+          this.updateSearch(value);
         })
         .fontSize(Layout.fontUi)
         .fontColor(Theme.textPrimary)
@@ -351,7 +408,67 @@ export struct SessionDrawer {
       this.header()
       this.searchBox()
 
-      if (this.filtered().length === 0) {
+      if (this.query.trim().length > 0) {
+        List({ space: 3 }) {
+          ForEach(this.matchingTitles, (session: SessionMeta) => {
+            ListItem() {
+              this.sessionRow(session)
+            }
+          }, (session: SessionMeta) => session.sessionId)
+          ForEach(this.matchingMessages, (hit: SearchHit) => {
+            ListItem() {
+              Button() {
+                Column({ space: 4 }) {
+                  Row({ space: Layout.s2 }) {
+                    Text(hit.sessionTitle || '对话消息')
+                      .fontSize(Layout.fontCaption).fontColor(Theme.textSecondary)
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                    if (hit.createdAt > 0) {
+                      Text(this.messageHitTime(hit.createdAt))
+                        .fontSize(Layout.fontCaption).fontColor(Theme.textSecondary)
+                    }
+                  }
+                  .width('100%')
+                  Text(hit.snippet)
+                    .fontSize(Layout.fontSmall).fontColor(Theme.textPrimary)
+                    .width('100%').maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+              }
+                .width('100%')
+                .padding(Layout.s3)
+                .constraintSize({ minHeight: 44 })
+                .backgroundColor(Theme.bgSurface)
+                .accessibilityText(`${hit.sessionTitle || '对话消息'} ${this.messageHitTime(hit.createdAt)} ${hit.snippet}`)
+                .onClick(() => this.onHit(hit))
+            }
+          }, (hit: SearchHit) => hit.nodeId)
+          if (this.searchError.length > 0 && !this.searchPending) {
+            ListItem() {
+              Row({ space: Layout.s2 }) {
+                Text(this.searchError).fontSize(Layout.fontSmall).fontColor(Theme.textSecondary).layoutWeight(1)
+                Button('重试').onClick(() => this.search(this.query.trim(), this.searchRevision))
+              }.padding(Layout.s3)
+            }
+          } else if (this.searchPending ||
+            (this.matchingTitles.length === 0 && this.matchingMessages.length === 0)) {
+            ListItem() {
+              Text(this.searchPending ? '搜索中' : '无匹配对话或消息')
+                .fontSize(Layout.fontSmall).fontColor(Theme.textTertiary).padding(Layout.s3)
+            }
+          }
+          if (this.moreSearch && !this.searchPending && this.searchError.length === 0) {
+            ListItem() {
+              Button('查看更多结果').onClick(() => {
+                this.searchLimit += 20;
+                this.search(this.query.trim(), this.searchRevision);
+              })
+            }
+          }
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .padding({ left: Layout.s2, right: Layout.s2 })
+      } else if (this.sessions.length === 0) {
         Column() {
           Text('无匹配对话')
             .fontSize(Layout.fontSmall)
@@ -362,11 +479,16 @@ export struct SessionDrawer {
         .justifyContent(FlexAlign.Center)
       } else {
         List({ space: 3 }) {
-          ForEach(this.filtered(), (session: SessionMeta) => {
+          ForEach(this.sessions, (session: SessionMeta) => {
             ListItem() {
               this.sessionRow(session)
             }
           }, (session: SessionMeta) => session.sessionId)
+          if (this.hasMore) {
+            ListItem() {
+              Button('加载更多对话').onClick(() => this.onMore())
+            }
+          }
         }
         .layoutWeight(1)
         .width('100%')

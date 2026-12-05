@@ -2,6 +2,7 @@
  * 非敏感设置键常量（Preferences key）。密钥一律走 SecretApi。
  */
 export class SettingsKeys {
+  static readonly ACTIVE_PROFILE: string = 'chat.activeProfile';
   static readonly ACTIVE_PROVIDER: string = 'chat.activeProvider';
   static readonly ACTIVE_MODEL: string = 'chat.activeModel';
   /** 'quick' | 'deep' | 'off'：快速 / 深度思考 / 关闭思考 */

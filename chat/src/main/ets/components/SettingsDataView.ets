@@ -5,8 +5,9 @@
  * 重建索引、通知权限、分享内容整理。操作结果只占一行。
  */
 import { pasteboard } from '@kit.BasicServicesKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { ExportResult, ImportResult, SessionMeta, SettingsKeys } from '@app/core_model';
+import { ExportResult, ImportResult, ImportSessionIssue, SessionMeta, SettingsKeys, newId } from '@app/core_model';
 import { AppServices } from '../app/AppServices';
 import { HapticUtil } from '../app/HapticUtil';
 import { Icons, Layout, Theme } from '../app/Theme';
@@ -22,20 +23,22 @@ export struct SettingsDataView {
   @State private statusText: string = '';
   @State private statusError: boolean = false;
 
-  @State private lanOn: boolean = false;
   @State private lanBusy: boolean = false;
   @State private lanUrl: string = '';
   @State private lanHint: string = '';
+  @State private lanCode: string = '';
+  @StorageLink('lanEditorStatus') private lanStatus: string = '';
 
   @State private notifyOn: boolean = false;
 
   @State private exportBusy: boolean = false;
   @State private exportText: string = '';
   @State private exportPath: string = '';
+  @State private exportMissing: number = 0;
 
-  @State private importOpen: boolean = false;
-  @State private importPath: string = '';
   @State private importBusy: boolean = false;
+  @State private importDetail: string = '';
+  @State private importIssues: ImportSessionIssue[] = [];
 
   @State private indexBusy: boolean = false;
   @State private indexText: string = '';
@@ -86,11 +89,11 @@ export struct SettingsDataView {
   private load(): void {
     this.notifyOn = LiveViewBridge.get().isSupported();
     const lan: LanEditorServer = LanEditorServer.get();
-    this.lanOn = lan.isRunning();
     const info: LanServerInfo | null = lan.currentInfo();
     if (info !== null) {
       this.lanUrl = info.url;
       this.lanHint = info.ip === '127.0.0.1' ? '未获取到局域网地址' : info.note;
+      this.lanCode = info.pairingCode;
     }
     this.hasShared = true;
   }
@@ -105,14 +108,12 @@ export struct SettingsDataView {
       return;
     }
     this.lanStartedHere = false;
-    this.lanOn = false;
     this.lanUrl = '';
     this.lanHint = '';
-    if (LanEditorServer.get().isRunning()) {
-      LanEditorServer.get().stop().catch((err: Error) => {
-        hilog.warn(DOMAIN, TAG, 'release lan port failed: %{public}s', err.message);
-      });
-    }
+    this.lanCode = '';
+    LanEditorServer.get().stop().catch((err: Error) => {
+      hilog.warn(DOMAIN, TAG, 'release lan port failed: %{public}s', err.message);
+    });
   }
 
   private async toggleLan(enabled: boolean): Promise<void> {
@@ -120,26 +121,26 @@ export struct SettingsDataView {
       return;
     }
     this.lanBusy = true;
-    this.lanOn = enabled;
     try {
       if (enabled) {
-        const info: LanServerInfo = await LanEditorServer.get().start(8123);
         this.lanStartedHere = true;
+        const info: LanServerInfo = await LanEditorServer.get().start(8123);
         this.lanUrl = info.url;
+        this.lanCode = info.pairingCode;
         this.lanHint = info.ip === '127.0.0.1' ? '未获取到局域网地址' : info.note;
-        this.lanOn = true;
       } else {
         await LanEditorServer.get().stop();
         this.lanStartedHere = false;
         this.lanUrl = '';
         this.lanHint = '';
-        this.lanOn = false;
+        this.lanCode = '';
       }
       this.setStatus('', false);
     } catch (e) {
-      this.lanOn = false;
       this.lanUrl = '';
       this.lanHint = '';
+      this.lanCode = '';
+      this.lanStartedHere = false;
       this.setStatus(`${(e as Error).message}`, true);
     }
     this.lanBusy = false;
@@ -156,11 +157,14 @@ export struct SettingsDataView {
       return;
     }
     this.exportBusy = true;
+    this.exportPath = '';
+    this.exportMissing = 0;
     try {
       const result: ExportResult = await AppServices.get().requireModel().exporter.exportAll();
       this.exportPath = result.filePath;
       this.exportText = `${result.sessionCount} 段 · ${this.formatBytes(result.bytes)}`;
-      this.setStatus('导出完成', false);
+      this.exportMissing = result.missingAttachments;
+      await this.saveBackup(result.filePath);
     } catch (e) {
       this.exportText = '';
       this.setStatus(`导出失败：${(e as Error).message}`, true);
@@ -191,22 +195,67 @@ export struct SettingsDataView {
     }
   }
 
-  private async importZip(): Promise<void> {
-    const path: string = this.importPath.trim();
-    if (path.length === 0) {
-      this.setStatus('请填写压缩包路径', true);
+  private async saveBackup(path: string): Promise<void> {
+    const documentPicker = new picker.DocumentViewPicker(AppServices.get().requireContext());
+    const options = new picker.DocumentSaveOptions();
+    options.newFileNames = [path.substring(path.lastIndexOf('/') + 1)];
+    const uris = await documentPicker.save(options);
+    if (uris.length === 0) {
+      this.setStatus('已打包，可重新选择保存位置', false);
       return;
     }
-    this.importBusy = true;
+    const destination = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
     try {
-      const result: ImportResult = await AppServices.get().requireModel().exporter.importZip(path);
-      this.setStatus(`导入 ${result.sessions.length} 段，跳过 ${result.skipped} 段`, false);
-      this.importPath = '';
-      this.importOpen = false;
+      await fileIo.copyFile(path, destination.fd);
+      this.setStatus('备份已保存到文件', false);
+    } finally {
+      fileIo.closeSync(destination);
+    }
+  }
+
+  private async importZip(retry: boolean = false): Promise<void> {
+    if (this.importBusy) {
+      return;
+    }
+    const ids = retry ? this.importIssues.map((issue: ImportSessionIssue): string => issue.sessionId) : undefined;
+    this.importBusy = true;
+    let path: string = '';
+    try {
+      const context = AppServices.get().requireContext();
+      const documentPicker = new picker.DocumentViewPicker(context);
+      const options = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = 1;
+      options.fileSuffixFilters = ['ZIP 备份|.zip'];
+      const uris = await documentPicker.select(options);
+      if (uris.length === 0) {
+        return;
+      }
+      path = `${context.cacheDir}/${newId('backup')}.zip`;
+      const source = fileIo.openSync(uris[0], fileIo.OpenMode.READ_ONLY);
+      try {
+        await fileIo.copyFile(source.fd, path);
+      } finally {
+        fileIo.closeSync(source);
+      }
+      const result: ImportResult = await AppServices.get().requireModel().exporter.importZip(path, ids);
+      this.importIssues = result.issues;
+      if (result.issues.length > 0) {
+        const partial = result.issues.filter((issue: ImportSessionIssue): boolean => issue.kind === 'partial').length;
+        const missing = result.issues.filter((issue: ImportSessionIssue): boolean => issue.kind === 'missing').length;
+        const failed = result.issues.length - partial - missing;
+        this.setStatus(`恢复 ${result.sessions.length} 段 · 残缺 ${partial} · 缺失 ${missing} · 失败 ${failed}`, true);
+      } else {
+        this.setStatus(`导入 ${result.sessions.length} 段，跳过 ${result.skipped} 项`, result.sessions.length === 0);
+      }
+      this.importDetail = result.warnings.join('\n');
     } catch (e) {
       this.setStatus(`导入失败：${(e as Error).message}`, true);
+    } finally {
+      this.importBusy = false;
+      if (path.length > 0) {
+        await fileIo.unlink(path).catch(() => {});
+      }
     }
-    this.importBusy = false;
   }
 
   private async rebuildIndex(): Promise<void> {
@@ -259,24 +308,35 @@ export struct SettingsDataView {
         SymbolGlyph(Icons.laptop).fontSize(Layout.iconM).fontColor([Theme.iconSecondary])
         Column({ space: 2 }) {
           Text('电脑局域网编辑').fontSize(Layout.fontUi).fontColor(Theme.textPrimary)
-          if (this.lanOn && this.lanUrl.length > 0) {
+          if (this.lanStatus === '电脑已配对') {
+            Text('电脑已配对').fontSize(Layout.fontCaption).fontColor(Theme.brand)
+          } else if (this.lanStatus === '已开启' && this.lanUrl.length > 0) {
             Text(this.lanUrl).fontSize(Layout.fontCaption).fontColor(Theme.brand).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          } else if (this.lanHint.length > 0) {
-            Text(this.lanHint).fontSize(Layout.fontCaption).fontColor(Theme.textTertiary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else if (this.lanStatus.length > 0) {
+            Text(this.lanStatus).fontSize(Layout.fontCaption).fontColor(Theme.textTertiary)
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
-        if (this.lanOn && this.lanUrl.length > 0) {
+        if (this.lanStatus === '已开启' && this.lanUrl.length > 0) {
           SymbolGlyph(Icons.copy).fontSize(Layout.iconM).fontColor([Theme.iconSecondary]).padding({ right: Layout.s2 })
             .onClick(() => {
               this.copyText(this.lanUrl, '地址已复制');
             })
         }
-        Toggle({ type: ToggleType.Switch, isOn: this.lanOn }).selectedColor(Theme.brand).enabled(!this.lanBusy)
+        Toggle({ type: ToggleType.Switch, isOn: this.lanStatus === '已开启' || this.lanStatus === '电脑已配对' })
+          .selectedColor(Theme.brand).enabled(!this.lanBusy)
           .onChange((isOn: boolean) => {
             this.toggleLan(isOn);
           })
       }.width('100%')
+      if (this.lanStatus === '已开启' && this.lanCode.length > 0) {
+        Text(`配对码 ${this.lanCode} · 10 分钟内有效`).fontSize(Layout.fontSmall).fontColor(Theme.textPrimary)
+        if (this.lanHint === '未获取到局域网地址') {
+          Text(this.lanHint).fontSize(Layout.fontCaption).fontColor(Theme.textSecondary)
+        }
+        Text('请在信任的 Wi-Fi 上使用，并仅将配对码输给自己的电脑。')
+          .fontSize(Layout.fontCaption).fontColor(Theme.textSecondary)
+      }
     }.width('100%').padding(Layout.s3).backgroundColor(Theme.bgSurface).borderRadius(Layout.radiusL).border({ width: 1, color: Theme.border })
   }
 
@@ -303,12 +363,15 @@ export struct SettingsDataView {
       Column({ space: 2 }) {
         Text('导出对话历史').fontSize(Layout.fontUi).fontColor(Theme.textPrimary)
         Text(this.exportText.length > 0 ? this.exportText : '全部对话打包 ZIP').fontSize(Layout.fontCaption).fontColor(Theme.textTertiary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.exportMissing > 0) {
+          Text(`${this.exportMissing} 处附件缺少原件`).fontSize(Layout.fontCaption).fontColor(Theme.warning)
+        }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
-      if (this.exportPath.length > 0) {
-        SymbolGlyph(Icons.copy).fontSize(Layout.iconM).fontColor([Theme.iconSecondary])
+      if (!this.exportBusy && this.exportPath.length > 0) {
+        Text('另存').fontSize(Layout.fontSmall).fontColor(Theme.brand)
           .onClick(() => {
-            this.copyText(this.exportPath, '路径已复制');
+            this.saveBackup(this.exportPath).catch((e: Error) => this.setStatus(`保存失败：${e.message}`, true));
           })
       }
       if (this.exportBusy) {
@@ -328,23 +391,21 @@ export struct SettingsDataView {
       Row({ space: Layout.s3 }) {
         SymbolGlyph(Icons.upload).fontSize(Layout.iconM).fontColor([Theme.iconSecondary])
         Text('导入对话历史').fontSize(Layout.fontUi).fontColor(Theme.textPrimary).layoutWeight(1)
-        SymbolGlyph(this.importOpen ? Icons.chevronUp : Icons.chevronDown).fontSize(Layout.iconM).fontColor([Theme.iconSecondary])
+        Button(this.importBusy ? '导入中' : '选择 ZIP')
+          .enabled(!this.importBusy)
+          .onClick(() => this.importZip())
       }.width('100%')
-      .onClick(() => {
-        this.importOpen = !this.importOpen;
-      })
-
-      if (this.importOpen) {
-        Row({ space: Layout.s2 }) {
-          TextInput({ text: this.importPath, placeholder: '压缩包路径' }).fontSize(Layout.fontUi).height(36).layoutWeight(1).backgroundColor(Theme.bgPage).borderRadius(Layout.radiusM).padding({ left: Layout.s3, right: Layout.s3 })
-            .onChange((value: string) => {
-              this.importPath = value;
-            })
-          Text(this.importBusy ? '导入中' : '导入').fontSize(Layout.fontSmall).fontColor(Theme.textOnBrand).padding({ left: Layout.s3, right: Layout.s3, top: 6, bottom: 6 }).borderRadius(Layout.radiusM).backgroundColor(Theme.brand)
-            .onClick(() => {
-              this.importZip();
-            })
-        }.width('100%')
+      if (this.importIssues.length > 0) {
+        Button('选择备份并重试失败会话')
+          .enabled(!this.importBusy)
+          .onClick(() => this.importZip(true))
+        ForEach(this.importIssues, (issue: ImportSessionIssue) => {
+          Text(`「${issue.title}」 ${issue.message}`)
+            .fontSize(Layout.fontCaption).fontColor(Theme.textSecondary).width('100%')
+        }, (issue: ImportSessionIssue): string => issue.sessionId)
+      }
+      if (this.importDetail.length > 0) {
+        Text(this.importDetail).fontSize(Layout.fontCaption).fontColor(Theme.textSecondary).width('100%')
       }
     }.width('100%').padding(Layout.s3).backgroundColor(Theme.bgSurface).borderRadius(Layout.radiusL).border({ width: 1, color: Theme.border })
   }

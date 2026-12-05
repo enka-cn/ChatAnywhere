@@ -19,11 +19,12 @@ import {
 import { ModelProfile, ThinkingLevel, WebMode } from '@app/core_protocol';
 import { AppServices } from '../app/AppServices';
 import { AttachmentRef, BranchOption, ChatRuntimeApi, RuntimeSnapshot } from './ChatRuntimeApi';
-import { RuntimeHost, RuntimeMetrics, emptySnapshot } from './runtime/RuntimeTypes';
+import { RuntimeHost, RuntimeMetrics, emptySnapshot, setRuntimeError } from './runtime/RuntimeTypes';
 import { SessionController } from './runtime/SessionController';
 import { SettingsController } from './runtime/SettingsController';
 import { StreamTurnExecutor } from './runtime/StreamTurnExecutor';
 import { TurnCoordinator } from './runtime/TurnCoordinator';
+import { ConversationOperations } from './runtime/ConversationOperations';
 import { RoundResult } from './runtime/RoundTypes';
 import { SnapshotNotifier } from './runtime/SnapshotNotifier';
 import { percentText } from './runtime/RuntimeUtils';
@@ -42,6 +43,7 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
   private settings: SettingsController;
   private turn: StreamTurnExecutor;
   private turns: TurnCoordinator;
+  private operations: ConversationOperations = new ConversationOperations();
 
   constructor(services: AppServices) {
     this.services = services;
@@ -79,27 +81,29 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
     if (!ok) {
       const reason: string = services.initError.length > 0 ? services.initError
         : '应用还没有准备就绪，请稍后重试';
-      this.snapshotValue.errorMessage = reason;
+      setRuntimeError(this.snapshotValue, reason);
       this.notifyNow();
       this.initPromise = null;
       return;
     }
     try {
+      setRuntimeError(this.snapshotValue, '');
       await this.settings.reloadSettings();
       await this.sessions.openLastOrNewSession();
       await this.sessions.refreshNodes(true);
       await this.settings.refreshPersonaState();
       this.notifyNow();
+      this.inited = true;
     } catch (e) {
-      this.snapshotValue.errorMessage = `打开对话失败：${(e as Error).message}`;
+      this.snapshotValue.historyError = '暂时无法打开对话历史，请重试';
+      this.initPromise = null;
       this.notifyNow();
     }
-    this.inited = true;
   }
 
   /** 是否正忙（正在生成或正在整理记忆）。页面用它避免把用户刚输入的文本吞掉。 */
   isBusy(): boolean {
-    return this.turns.isBusy();
+    return this.operations.isBusy();
   }
 
   /** 重新读取设置（从设置页 / 技能页返回时刷新模型、思考、联网、角色、密钥状态）。 */
@@ -109,8 +113,8 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
     }
     try {
       await this.settings.reloadSettings();
-      this.recomputeMetrics();
       await this.settings.refreshPersonaState();
+      this.recomputeMetrics();
       this.notifyNow();
     } catch (e) {
       // 设置读取失败时保持上一份配置，不打断对话
@@ -121,8 +125,8 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
   // 会话管理
   // -------------------------------------------------------------------------
 
-  listSessions(): Promise<SessionMeta[]> {
-    return this.sessions.listSessions();
+  listSessions(limit: number = 50, offset: number = 0, title: string = ''): Promise<SessionMeta[]> {
+    return this.sessions.listSessions(limit, offset, title);
   }
 
   currentSessionId(): string {
@@ -130,25 +134,51 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
   }
 
   async newSession(): Promise<string> {
-    await this.init();
-    const id: string = await this.sessions.newSession();
-    await this.settings.refreshPersonaState();
-    this.recomputeMetrics();
-    this.notifyNow();
-    return id;
+    return this.operations.navigate(() => this.stop(), async (): Promise<string> => {
+      await this.init();
+      const id: string = await this.sessions.newSession();
+      await this.settings.refreshPersonaState();
+      this.recomputeMetrics();
+      this.notifyNow();
+      return id;
+    });
   }
 
   async openSession(sessionId: string): Promise<void> {
-    await this.init();
-    await this.sessions.openSession(sessionId);
-    await this.settings.refreshPersonaState();
-    this.notifyNow();
+    await this.operations.navigate(() => this.stop(), async (): Promise<void> => {
+      await this.init();
+      await this.sessions.openSession(sessionId);
+      await this.settings.refreshPersonaState();
+      this.notifyNow();
+    });
+  }
+
+  async openHistoryHit(hit: SearchHit): Promise<string | null> {
+    return this.operations.navigate(() => this.stop(), async (): Promise<string | null> => {
+      await this.init();
+      if (this.sessions.currentSessionId() !== hit.sessionId) {
+        await this.sessions.openSession(hit.sessionId);
+      }
+      if (this.sessions.currentSessionId() !== hit.sessionId) {
+        throw new Error('找不到这段对话');
+      }
+      const summary = await this.sessions.activatePathTo(hit.nodeId);
+      await this.settings.refreshPersonaState();
+      this.notifyNow();
+      return summary;
+    });
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    await this.sessions.deleteSession(sessionId);
-    await this.settings.refreshPersonaState();
-    this.notifyNow();
+    const affectsCurrent = sessionId === this.sessions.currentSessionId();
+    await this.operations.navigate(() => this.stop(), async (): Promise<void> => {
+      await this.init();
+      await this.sessions.deleteSession(sessionId);
+      if (affectsCurrent) {
+        await this.settings.refreshPersonaState();
+      }
+      this.notifyNow();
+    }, affectsCurrent);
   }
 
   async renameSession(sessionId: string, title: string): Promise<void> {
@@ -159,68 +189,71 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
   // 对话（编排委派给 TurnCoordinator）
   // -------------------------------------------------------------------------
 
-  async send(text: string, attachments?: AttachmentRef[]): Promise<void> {
-    if (this.turns.isBusy()) {
-      return;
-    }
-    await this.init();
-    await this.turns.send(text, attachments);
+  send(text: string, attachments?: AttachmentRef[], onSaved?: () => void): Promise<void> {
+    return this.runTurn(() => this.turns.send(text, attachments, onSaved));
   }
 
   stop(): void {
     this.turn.stop();
   }
 
-  async retryLast(): Promise<void> {
-    if (this.turns.isBusy()) {
-      return;
-    }
-    await this.init();
-    await this.turns.retryLast();
+  retryLast(): Promise<void> {
+    return this.runTurn(() => this.turns.retryLast());
   }
 
   /** 重新生成指定某条回答（长按老消息用；旧分支完整保留）。 */
-  async regenerateNode(nodeId: string): Promise<void> {
-    if (this.turns.isBusy()) {
-      return;
-    }
-    await this.init();
-    await this.turns.regenerateNode(nodeId);
+  regenerateNode(nodeId: string): Promise<void> {
+    return this.runTurn(() => this.turns.regenerateNode(nodeId));
   }
 
-  async editUserNode(nodeId: string, newText: string): Promise<void> {
-    if (this.turns.isBusy()) {
-      return;
-    }
-    if (newText.trim().length === 0) {
-      return;
-    }
-    await this.init();
-    await this.turns.editUserNode(nodeId, newText);
+  editUserNode(nodeId: string, newText: string, onSaved?: () => void, attachments?: AttachmentRef[]): Promise<void> {
+    return this.runTurn(() => this.turns.editUserNode(nodeId, newText, onSaved, attachments));
   }
 
   branches(nodeId: string): Promise<BranchOption[]> {
     return this.sessions.branches(nodeId);
   }
 
+  branchOptions(sessionId: string, nodeIds: string[]): Promise<Map<string, BranchOption[]>> {
+    return this.sessions.branchOptions(sessionId, nodeIds);
+  }
+
+  retryHistory(): Promise<void> {
+    return this.operations.navigate(() => this.stop(), async (): Promise<void> => {
+      if (this.inited) {
+        await this.sessions.refreshNodes(true);
+      } else {
+        await this.init();
+      }
+    });
+  }
+
   switchBranch(parentId: string, childId: string): Promise<void> {
-    return this.sessions.switchBranch(parentId, childId);
+    return this.operations.navigate(() => this.stop(), () => this.sessions.switchBranch(parentId, childId));
   }
 
   // -------------------------------------------------------------------------
   // 记忆整理
   // -------------------------------------------------------------------------
 
-  async compactNow(): Promise<void> {
-    if (this.turns.isBusy()) {
-      return;
-    }
-    await this.init();
-    await this.turns.compactNow();
+  compactNow(): Promise<void> {
+    return this.runTurn(() => this.turns.compactNow());
   }
 
-  searchHistory(query: string): Promise<SearchHit[]> {
-    return this.services.requireModel().repo.search(query, 20);
+  private runTurn(action: () => Promise<void>): Promise<void> {
+    if (!this.operations.isBusy()) {
+      this.turn.resetTurn();
+    }
+    return this.operations.runTurn(async (): Promise<void> => {
+      await this.init();
+      if (!this.turn.isStopped()) {
+        await action();
+      }
+    });
+  }
+
+  searchHistory(query: string, limit: number = 20): Promise<SearchHit[]> {
+    return this.services.requireModel().repo.search(query, limit);
   }
 
   // -------------------------------------------------------------------------
@@ -302,10 +335,7 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
     const profile: ModelProfile | null = this.settings.profile();
     const window: number = profile === null ? this.snapshotValue.contextWindow : profile.contextWindow;
     let tokens: number = 0;
-    for (const node of this.sessions.nodes()) {
-      if (node.archived === true) {
-        continue;
-      }
+    for (const node of this.sessions.contextNodes()) {
       tokens += node.tokenEstimate > 0 ? node.tokenEstimate : estimateNodeTokens(node);
     }
     if (this.metricsValue.usageInputTokens > tokens) {
@@ -339,6 +369,10 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
     return this.sessions.requestPathTo(leafId);
   }
 
+  pathTo(leafId: string | null): Promise<ConversationNode[]> {
+    return this.sessions.pathTo(leafId);
+  }
+
   applyTitle(profile: ModelProfile, result: RoundResult, node: ConversationNode,
     path: ConversationNode[]): Promise<void> {
     return this.sessions.applyTitle(profile, result, node, path);
@@ -350,10 +384,6 @@ export class ChatRuntime implements ChatRuntimeApi, RuntimeHost {
 
   resetTurnTrace(): void {
     this.turn.resetTrace();
-  }
-
-  stopGeneration(): void {
-    this.turn.stop();
   }
 
   applyPersonaDefaults(): Promise<void> {

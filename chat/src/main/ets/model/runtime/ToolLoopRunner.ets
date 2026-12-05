@@ -5,7 +5,7 @@
  * 插件模块初始化失败（AppServices 已降级）时：每个技能调用都返回可读中文错误，
  * 绝不让工具失败打断整轮对话。
  */
-import { CanonicalItem, SourceRef, newItemId } from '@app/core_model';
+import { CanonicalItem, ConversationNode, SourceRef, newItemId } from '@app/core_model';
 import { ToolExecutionResult } from '@app/core_plugin';
 import { RuntimeHost } from './RuntimeTypes';
 import { RoundResult } from './RoundTypes';
@@ -23,7 +23,7 @@ export class ToolLoopRunner {
   }
 
   /** 执行本轮所有工具调用，落盘 tool_result 节点，返回其节点 id（无调用返回 null）。 */
-  async execute(result: RoundResult, parentNodeId: string): Promise<string | null> {
+  async execute(result: RoundResult, parent: ConversationNode, stopped: () => boolean): Promise<string | null> {
     const services = this.host.appServices();
     const items: CanonicalItem[] = [];
     for (const call of result.toolCalls) {
@@ -36,7 +36,10 @@ export class ToolLoopRunner {
       let content: string = '';
       let isError: boolean = false;
       let sources: SourceRef[] = [];
-      if (!services.hasPlugin()) {
+      if (stopped()) {
+        content = '已停止生成，本次没有执行这个技能。';
+        isError = true;
+      } else if (!services.hasPlugin()) {
         content = '技能模块暂时不可用，这次没法执行这个技能。';
         isError = true;
       } else {
@@ -75,7 +78,7 @@ export class ToolLoopRunner {
     if (items.length === 0) {
       return null;
     }
-    const node = buildToolNode(this.host.sessionId(), parentNodeId, items);
+    const node = buildToolNode(parent.sessionId, parent.nodeId, items);
     await this.host.appendNode(node);
     return node.nodeId;
   }

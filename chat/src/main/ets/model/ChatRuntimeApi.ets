@@ -48,12 +48,19 @@ export interface RuntimeSnapshot {
   title: string;
   /** 是否正在接收模型输出。 */
   streaming: boolean;
+  generating: boolean;
   /** 本轮已生成的正文（未落盘时用于渲染末尾活跃气泡）。 */
   streamingText: string;
   /** 本轮思考过程（深度思考时展示，可折叠）。 */
   streamingReasoning: string;
   /** 致命错误的中文提示（空串无错误）。 */
   errorMessage: string;
+  errorId: number;
+  errorRetriable: boolean;
+  historyError: string;
+  attachmentNodeId: string;
+  attachmentItemId: string;
+  errorCode: string;
   /** 非致命提示（如「已自动整理对话记忆」）。 */
   noticeMessage: string;
   /** 本轮上下文估算 token。 */
@@ -112,16 +119,18 @@ export interface ChatRuntimeApi {
   renameSession(sessionId: string, title: string): Promise<void>;
 
   // ---- 对话 ----
-  send(text: string, attachments?: AttachmentRef[]): Promise<void>;
+  send(text: string, attachments?: AttachmentRef[], onSaved?: () => void): Promise<void>;
   /** 停止本轮生成（保留已生成内容并落盘）。 */
   stop(): void;
   /** 重新生成最后一条助手回复（生成新分支）。 */
   retryLast(): Promise<void>;
   /** 编辑历史提问并生成新分支。 */
-  editUserNode(nodeId: string, newText: string): Promise<void>;
+  editUserNode(nodeId: string, newText: string, onSaved?: () => void, attachments?: AttachmentRef[]): Promise<void>;
 
   // ---- 分支 ----
   branches(nodeId: string): Promise<BranchOption[]>;
+  branchOptions(sessionId: string, nodeIds: string[]): Promise<Map<string, BranchOption[]>>;
+  retryHistory(): Promise<void>;
   switchBranch(parentId: string, childId: string): Promise<void>;
 
   // ---- 记忆 ----

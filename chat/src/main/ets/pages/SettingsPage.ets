@@ -14,6 +14,7 @@ import { SettingsDataView } from '../components/SettingsDataView';
 import { SettingsMemoryView } from '../components/SettingsMemoryView';
 import { SettingsModelsView } from '../components/SettingsModelsView';
 import { SettingsPersonaView } from '../components/SettingsPersonaView';
+import { LanEditorServer } from '../bridge/LanEditorServer';
 
 class SettingsCategory {
   id: string = '';
@@ -38,6 +39,7 @@ struct SettingsPage {
   @State private versionText: string = '';
 
   @State private category: string = 'personas';
+  @State private providerId: string = '';
   @State private unfolded: boolean = false;
   @State private foldedDetail: boolean = false;
 
@@ -61,6 +63,10 @@ struct SettingsPage {
       this.watcher.dispose();
       this.watcher = null;
     }
+  }
+
+  onPageHide(): void {
+    LanEditorServer.get().stop().catch(() => {});
   }
 
   private readVersion(): string {
@@ -95,6 +101,8 @@ struct SettingsPage {
         return;
       }
       const record: Record<string, Object> = raw as Record<string, Object>;
+      const provider: Object = record['providerId'];
+      this.providerId = typeof provider === 'string' ? provider as string : '';
       const category: Object = record['category'];
       if (typeof category === 'string') {
         const value: string = category as string;
@@ -307,7 +315,7 @@ struct SettingsPage {
     } else if (this.category === 'personas') {
       SettingsPersonaView()
     } else if (this.category === 'models') {
-      SettingsModelsView()
+      SettingsModelsView({ initialProviderId: this.providerId })
     } else if (this.category === 'memory') {
       SettingsMemoryView()
     } else {

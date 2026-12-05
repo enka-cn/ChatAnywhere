@@ -17,7 +17,7 @@ export {
 
 export { SecretApi } from './src/main/ets/interfaces/SecretApi';
 export { ProviderModelRecord, ModelRegistryApi } from './src/main/ets/interfaces/ModelRegistryApi';
-export { ExportResult, ImportResult, SessionExporterApi } from './src/main/ets/interfaces/ExportApi';
+export { ExportResult, ImportResult, ImportSessionIssue, SessionExporterApi } from './src/main/ets/interfaces/ExportApi';
 export { TrajectoryApi } from './src/main/ets/interfaces/TrajectoryApi';
 export { ModelLayer, ModelLayerOptions, CreateModelLayer } from './src/main/ets/interfaces/ModelLayer';
 export { SettingsKeys, SecretAliases } from './src/main/ets/interfaces/SettingsKeys';
@@ -48,7 +48,7 @@ export {
   makeSnippet, splitJsonLines
 } from './src/main/ets/util/NodeCodec';
 export {
-  resolveActiveLeafId, buildActivePath, pickDefaultChild, sortByCreated, groupByParent
+  resolveActiveLeafId, buildActivePath, pickDefaultChild, sortByCreated, groupByParent, selectBranchCheckpoint
 } from './src/main/ets/util/TrajectoryLogic';
 
 // ---- chat-demo v3 历史格式兼容（Milestone 5；纯逻辑，QA 可 Node 测试） ----

@@ -90,7 +90,8 @@ function redactLongTokenRuns(text: string): string {
 }
 
 /**
- * 请求体脱敏：可直接塞进 hilog 的一行摘要。
+ * 替换请求体中的部分二进制字段和长串，普通文本仍会保留。
+ * @deprecated 发送日志只记录元数据。
  * @param bodyJson Adapter 产出的请求 JSON 文本
  */
 export function redactRequestForLog(bodyJson: string): string {
@@ -99,6 +100,7 @@ export function redactRequestForLog(bodyJson: string): string {
   }
   const totalLength: number = bodyJson.length;
   let out: string = redactImageDataUrls(bodyJson);
+  out = out.replace(/"data":"[A-Za-z0-9+/=]+"/g, '"data":"(redacted)"');
   out = redactLongTokenRuns(out);
   if (out.length > MAX_LOG_LENGTH) {
     out = out.substring(0, MAX_LOG_LENGTH) + `…(truncated,total=${totalLength})`;

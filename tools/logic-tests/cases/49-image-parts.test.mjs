@@ -159,6 +159,18 @@ if (!anthMod) {
     assert.ok(!msg.content.some((part) => part.type === 'image'), '非法 file:// 仍生成 image block');
     assert.ok(msg.content.some((part) => part.type === 'text' && part.text === textItem.text), '正文 text 未保留');
   });
+
+  test('[Anthropic] PDF 以 document 块发送，正文和文件内容均保留', () => {
+    const bytes = Buffer.from('%PDF-1.7\n唯一编号 1122');
+    const item = { id: 'pdf', kind: 'file_ref', mimeType: 'application/pdf', fileId: '/sandbox/private.pdf',
+      dataUrl: `data:application/pdf;base64,${bytes.toString('base64')}` };
+    const body = parse(anthropic.buildRequest(p, [node('user', [textItem, item])], options));
+    const document = body.messages[0].content.find(part => part.type === 'document');
+    assert.equal(document.source.type, 'base64');
+    assert.equal(document.source.media_type, 'application/pdf');
+    assert.deepEqual(Buffer.from(document.source.data, 'base64'), bytes);
+    assert.ok(!JSON.stringify(body).includes(item.fileId));
+  });
 }
 
 // ============================== 日志脱敏 ==============================
@@ -166,6 +178,13 @@ if (!logMod || !logMod.redactRequestForLog) {
   skip('请求日志脱敏（全部用例）', missingReason(LOG_P));
 } else {
   const { redactRequestForLog } = logMod;
+
+  test('脱敏：短 Base64 文档也不会进入请求日志', () => {
+    const base64 = Buffer.from('%PDF-1.7').toString('base64');
+    const logged = redactRequestForLog(JSON.stringify({ type: 'document', source: { type: 'base64', data: base64 } }));
+    assert.ok(!logged.includes(base64));
+    assert.ok(logged.includes('document'));
+  });
 
   test('脱敏：data:image 大 Base64 → (redacted,len=N)，保留 input_image 结构与正文', () => {
     const body = JSON.stringify({

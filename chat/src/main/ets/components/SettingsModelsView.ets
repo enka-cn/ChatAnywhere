@@ -6,7 +6,7 @@
  * 点击 idle/error = 添加；点击 success = 取消（活跃模型自动回退）；失败保留绿色并提示。
  */
 import { ProviderModelRecord, SecretAliases, SettingsKeys } from '@app/core_model';
-import { ConnectionTestResult, ModelCatalogApi, ModelProfile, ProtocolKind } from '@app/core_protocol';
+import { ConnectionTestResult, ModelProfile, ProtocolKind } from '@app/core_protocol';
 import { AppServices } from '../app/AppServices';
 import { Icons, Layout, Theme } from '../app/Theme';
 import { ModelAddStatus } from './ModelProbeChip';
@@ -16,6 +16,8 @@ const PID_AN: string = 'anthropic';
 const PID_OA: string = 'openai_compat';
 @Component
 export struct SettingsModelsView {
+  @Prop initialProviderId: string = '';
+  @State private focusedProviderId: string = '';
   @State private dsUrl: string = 'https://api.deepseek.com';
   @State private anUrl: string = '';
   @State private oaUrl: string = '';
@@ -37,6 +39,7 @@ export struct SettingsModelsView {
   @State private oaPullResult: string = '';
   @State private profiles: ModelProfile[] = [];
   @State private records: ProviderModelRecord[] = [];
+  @State private activeProviderId: string = '';
   @State private activeModelId: string = '';
   @State private statusText: string = '';
   /** 模型胶囊四态（key = providerId:modelId；整体替换数组触发刷新）。 */
@@ -45,6 +48,8 @@ export struct SettingsModelsView {
   @State private toggleError: string = '';
   @State private toggleErrorProvider: string = '';
   aboutToAppear(): void {
+    const provider = this.initialProviderId;
+    this.focusedProviderId = provider === PID_DS || provider === PID_AN || provider === PID_OA ? provider : '';
     this.load();
   }
   private async load(): Promise<void> {
@@ -80,15 +85,15 @@ export struct SettingsModelsView {
       const services = AppServices.get();
       const catalog = services.requireProtocol().catalog;
       this.profiles = catalog.listProfiles();
-      const stored: string = await services.requireModel().repo.getString(SettingsKeys.ACTIVE_MODEL, '');
-      const found: ModelProfile | null = stored.length > 0 ? catalog.findByModelId(stored) : null;
-      this.activeModelId = found !== null ? found.modelId : '';
-      if (this.activeModelId.length === 0 && this.profiles.length > 0) {
-        const fallback: ModelProfile | null = catalog.defaultProfile();
-        this.activeModelId = fallback !== null ? fallback.modelId : this.profiles[0].modelId;
+      this.activeModelId = '';
+      this.activeProviderId = '';
+      if (this.profiles.length > 0) {
+        const found = await services.resolveActiveProfile();
+        this.activeModelId = found.modelId;
+        this.activeProviderId = found.providerId;
       }
     } catch (e) {
-      this.setStatus(`${(e as Error).message}`);
+      this.setStatus((e as Error).message);
     }
   }
   private async reloadRecords(): Promise<void> {
@@ -336,20 +341,12 @@ export struct SettingsModelsView {
   private async appendModel(providerId: string, modelId: string): Promise<void> {
     const key: string = `${providerId}:${modelId}`;
     this.setStatusFor(key, 'loading', '');
-    const hadActive: boolean = this.activeModelId.length > 0;
     try {
       const services = AppServices.get();
       const catalog = services.requireProtocol().catalog;
       await catalog.setModelEnabled(providerId, modelId, true);
       await this.load();
       this.setStatusFor(key, 'success', '');
-      if (!hadActive) {
-        const found: ModelProfile | null = catalog.get(providerId, modelId);
-        if (found !== null) {
-          await services.setActiveProfile(found.providerId, found.modelId);
-          this.activeModelId = found.modelId;
-        }
-      }
       this.setStatus(`${this.titleFor(providerId)}：已添加 ${modelId}`);
     } catch (e) {
       const raw: string = (e as Error).message;
@@ -361,10 +358,10 @@ export struct SettingsModelsView {
       }
     }
   }
-  /** 取消：loading → unregister → load → idle；活跃模型被移除时自动回退。 */
+  /** 取消启用；如果移除的是当前模型，在设置中引导用户重选。 */
   private async removeModel(providerId: string, modelId: string): Promise<void> {
     const key: string = `${providerId}:${modelId}`;
-    const wasActive: boolean = this.activeModelId === modelId;
+    const wasActive = this.activeProviderId === providerId && this.activeModelId === modelId;
     this.setStatusFor(key, 'loading', '');
     try {
       const services = AppServices.get();
@@ -374,7 +371,8 @@ export struct SettingsModelsView {
       this.setStatusFor(key, 'idle', '');
       this.toggleError = '';
       if (wasActive) {
-        await this.rollbackActive(services, catalog, providerId);
+        this.setStatus('原模型已移除，请选择新的服务商与模型');
+        return;
       }
       this.setStatus(`${this.titleFor(providerId)}：已取消 ${modelId}`);
     } catch (e) {
@@ -387,24 +385,6 @@ export struct SettingsModelsView {
       if (this.statusOfKey(key) === 'loading') {
         this.setStatusFor(key, 'success', '');
       }
-    }
-  }
-  /** 被移除的是当前模型：有剩余切第一项，无剩余清空；回退失败仅提示，不改胶囊状态。 */
-  private async rollbackActive(services: AppServices, catalog: ModelCatalogApi, providerId: string): Promise<void> {
-    try {
-      const remaining: ModelProfile[] = catalog.listProfiles();
-      if (remaining.length > 0) {
-        await services.setActiveProfile(remaining[0].providerId, remaining[0].modelId);
-        this.activeModelId = remaining[0].modelId;
-      } else {
-        await services.clearActiveProfile();
-        this.activeModelId = '';
-      }
-    } catch (e) {
-      const raw: string = (e as Error).message;
-      const reason: string = raw.length > 60 ? raw.substring(0, 60) : raw;
-      this.toggleErrorProvider = providerId;
-      this.toggleError = `取消失败：${reason.length > 0 ? reason : '请重试'}`;
     }
   }
   private setTesting(providerId: string, value: boolean): void {
@@ -423,6 +403,7 @@ export struct SettingsModelsView {
     try {
       await AppServices.get().setActiveProfile(profile.providerId, profile.modelId);
       this.activeModelId = profile.modelId;
+      this.activeProviderId = profile.providerId;
       this.setStatus(`当前模型：${profile.label}`);
     } catch (e) {
       this.setStatus(`${(e as Error).message}`);
@@ -435,7 +416,7 @@ export struct SettingsModelsView {
         Text(profile.label).fontSize(Layout.fontUi).fontColor(Theme.textPrimary)
         Text(profile.modelId).fontSize(Layout.fontCaption).fontColor(Theme.textTertiary)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (profile.modelId === this.activeModelId) {
+      if (profile.providerId === this.activeProviderId && profile.modelId === this.activeModelId) {
         SymbolGlyph(Icons.check).fontSize(Layout.iconM).fontColor([Theme.brand])
       }
     }.width('100%').height(48).padding({ left: Layout.s3, right: Layout.s3 })
@@ -449,23 +430,28 @@ export struct SettingsModelsView {
         if (this.statusText.length > 0) {
           Text(this.statusText).fontSize(Layout.fontSmall).fontColor(Theme.textSecondary).width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        VendorCard({
+        if (this.focusedProviderId.length === 0 || this.focusedProviderId === PID_DS) {
+          VendorCard({
           providerId: PID_DS, title: 'DeepSeek', configured: this.dsConfigured, urlEditable: false, url: $dsUrl,
           testing: this.dsTesting, pulling: this.dsPulling, testResult: this.dsTestResult, pullResult: this.dsPullResult,
           models: this.recordsFor(PID_DS), statuses: this.modelStatuses,
           notice: this.toggleErrorProvider === PID_DS ? this.toggleError : '',
           onSaveKey: (key: string) => this.saveKey(PID_DS, key), onTest: (key: string) => this.test(PID_DS, key),
           onPull: (key: string) => this.pull(PID_DS, key), onAddModel: (modelId: string) => this.toggleModel(PID_DS, modelId)
-        })
-        VendorCard({
+          })
+        }
+        if (this.focusedProviderId.length === 0 || this.focusedProviderId === PID_AN) {
+          VendorCard({
           providerId: PID_AN, title: 'Anthropic', configured: this.anConfigured, urlEditable: true, url: $anUrl,
           testing: this.anTesting, pulling: this.anPulling, testResult: this.anTestResult, pullResult: this.anPullResult,
           models: this.recordsFor(PID_AN), statuses: this.modelStatuses,
           notice: this.toggleErrorProvider === PID_AN ? this.toggleError : '',
           onSaveKey: (key: string) => this.saveKey(PID_AN, key), onTest: (key: string) => this.test(PID_AN, key),
           onPull: (key: string) => this.pull(PID_AN, key), onAddModel: (modelId: string) => this.toggleModel(PID_AN, modelId)
-        })
-        Column({ space: Layout.s2 }) {
+          })
+        }
+        if (this.focusedProviderId.length === 0 || this.focusedProviderId === PID_OA) {
+          Column({ space: Layout.s2 }) {
           VendorCard({
             providerId: PID_OA, title: 'OpenAI 兼容', configured: this.oaConfigured, urlEditable: true, url: $oaUrl,
             testing: this.oaTesting, pulling: this.oaPulling, testResult: this.oaTestResult, pullResult: this.oaPullResult,
@@ -478,7 +464,11 @@ export struct SettingsModelsView {
             .onChange((value: string) => {
               this.oaModel = value;
             })
-        }.width('100%')
+          }.width('100%')
+        }
+        if (this.focusedProviderId.length > 0) {
+          Button('查看全部厂商').onClick(() => { this.focusedProviderId = ''; })
+        }
         Text('当前模型').fontSize(Layout.fontSmall).fontColor(Theme.textSecondary).width('100%').padding({ left: Layout.s1, top: Layout.s2 })
         if (this.profiles.length === 0) {
           Text('填写密钥并拉取模型后才可对话').fontSize(Layout.fontUi).fontColor(Theme.textTertiary).width('100%').padding(Layout.s3).backgroundColor(Theme.bgSurface).borderRadius(Layout.radiusL)

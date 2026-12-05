@@ -132,28 +132,29 @@ test('取消添加：ModelProbeChip success 可点击取消、loading 不可点�
   console.log('  证据：success 可点击取消、loading 防连点；VendorCard 透传 notice');
 });
 
-test('取消链路：SettingsModelsView 含 toggleModel + unregister + clearActiveProfile + toggleError 双向流转', () => {
+test('取消链路：移除当前模型时按服务商识别并提示重选', () => {
   const view = read(path.join(CHAT_ETS, 'components', 'SettingsModelsView.ets'));
   assert.ok(view.includes('toggleModel('), '缺少 toggleModel 双向入口');
   assert.ok(view.includes('unregister('), '取消未调用 catalog.unregister');
-  assert.ok(view.includes('clearActiveProfile'), '无剩余模型时未调用 clearActiveProfile');
+  assert.match(view, /activeProviderId === providerId && this.activeModelId === modelId/);
+  assert.ok(view.includes('原模型已移除，请选择新的服务商与模型'));
   assert.ok(view.includes('toggleError'), '缺少 toggleError 失败提示');
   assert.ok(view.includes("'loading'") && view.includes("'idle'") && view.includes("'success'"),
     '取消状态流转（loading→idle/success）不完整');
-  console.log('  证据：toggleModel + unregister + clearActiveProfile + toggleError（loading→idle/success）齐全');
+  console.log('  证据：取消后保留用户选择，当前模型被移除时提示重选');
 });
 
 // ---------------------------------------------------------------------------
-// 4) 契约：unregister / clearActiveProfile / 颜色不变
+// 4) 契约：unregister / 服务商和模型联合选择 / 颜色不变
 // ---------------------------------------------------------------------------
-test('契约：ModelCatalogApi/ModelCatalog 有 unregister，AppServices 有 clearActiveProfile，颜色仍 64 键（v3.6 日夜两套精确值）', () => {
+test('契约：ModelCatalogApi/ModelCatalog 有 unregister，AppServices 按服务商和模型选择，颜色仍 64 键（v3.6 日夜两套精确值）', () => {
   const proto = read(path.join(PKG, 'core_protocol', 'src', 'main', 'ets', 'interfaces', 'ProtocolLayer.ets'));
   assert.ok(/unregister\(\s*providerId:\s*string,\s*modelId:\s*string\s*\)/.test(proto),
     'ModelCatalogApi 缺少 unregister(providerId, modelId)');
   const catalog = read(path.join(PKG, 'core_protocol', 'src', 'main', 'ets', 'ModelCatalog.ets'));
   assert.ok(catalog.includes('async unregister('), 'ModelCatalog 缺少 unregister 实现');
   const app = read(path.join(CHAT_ETS, 'app', 'AppServices.ets'));
-  assert.ok(app.includes('async clearActiveProfile('), 'AppServices 缺少 clearActiveProfile');
+  assert.match(app, /catalog\.get\(providerId, modelId\)/);
 
   const load = (mode) => JSON.parse(read(path.join(RES, mode, 'element', 'color.json')));
   const bk = load('base').color.map((c) => c.name);

@@ -7,7 +7,7 @@
  * 2) 发包前 `StreamTurnExecutor.prepareRequestPath` 深拷贝节点并注入 `dataUrl`（临时字段不落库），
  *    图片读取失败抛中文错误中止发包，工具多轮按 fileId 复用缓存；日志脱敏不打印 Base64；
  * 3) 三厂商投影：DeepSeek input_image(image_url/file_id)、OpenAI image_url part、Anthropic base64 source，
- *    且绝不出现 `file://`；`RequestLog.redactRequestForLog` 在 ProtocolLayerFactory 统一脱敏。
+ *    且绝不出现 `file://`；ProtocolLayerFactory 只记录请求元数据。
  */
 import { test, assert, summarize } from './_harness.mjs';
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
@@ -90,22 +90,16 @@ test('数据契约：CanonicalItem.dataUrl 为临时字段，NodeFactory 只把�
 // ---------------------------------------------------------------------------
 // 2) 运行时注入与中止
 // ---------------------------------------------------------------------------
-test('StreamTurnExecutor：nodeFromJson(nodeToJson()) 克隆 + ImageEncoder.toDataUrl + 失败中止文案 + 脱敏结构日志', () => {
+test('生成流程准备图片请求副本并提示当前缺件', () => {
   const p = path.join(CHAT_ETS, 'model', 'runtime', 'StreamTurnExecutor.ets');
   assert.ok(exists(p), '缺少 StreamTurnExecutor.ets');
-  const text = read(p);
+  assert.match(read(p), /await prepareRequestPath\(/);
+  const text = read(path.join(CHAT_ETS, 'model', 'runtime', 'RequestAttachments.ets'));
   assert.ok(text.includes('nodeFromJson(nodeToJson('), '缺少 nodeFromJson(nodeToJson()) 请求专用深拷贝');
   assert.ok(text.includes('ImageEncoder.toDataUrl('), '缺少 ImageEncoder.toDataUrl 注入');
   assert.ok(text.includes('图片读取失败'), '缺少「图片读取失败」中止文案');
   assert.ok(text.includes('imageCache') || text.includes('imageCache.'), '缺少同轮图片缓存（工具循环复用）');
-  // 脱敏日志：只打 role/kind/文本长度/dataUrl 长度
-  assert.ok(text.includes('logRequestStructure'), '缺少 logRequestStructure');
-  for (const marker of ['text.len=', 'dataUrl.len=', 'role=', 'items=']) {
-    assert.ok(text.includes(marker), `脱敏日志缺少 ${marker}`);
-  }
-  assert.ok(!text.includes('dataUrl) === undefined ?'), '日志疑似打印 dataUrl 原文');
-  assert.ok(!/hilog\.[a-z]+\([^;]*item\.dataUrl(?!\.length)/.test(text), '日志可能打印 dataUrl 原文（非 length）');
-  console.log('  证据：深拷贝克隆 + toDataUrl 注入 + 图片读取失败中止 + imageCache 复用 + 只打 text.len/dataUrl.len 的脱敏日志');
+  assert.doesNotMatch(text, /hilog\./);
 });
 
 // ---------------------------------------------------------------------------
@@ -130,18 +124,10 @@ test('Adapters：DeepSeek 大小写不敏感视觉判定 + file-api- + image_url
   console.log('  证据：DeepSeek toLowerCase/file-api-/image_url；OpenAI image_url part；Anthropic base64 source + media_type');
 });
 
-test('RequestLog：纯逻辑脱敏（redacted,len=N / 4000 截断）且被 ProtocolLayerFactory.send 调用', () => {
-  const logPath = path.join(REPO, 'packages', 'core_protocol', 'src', 'main', 'ets', 'util', 'RequestLog.ets');
-  assert.ok(exists(logPath), '缺少 util/RequestLog.ets');
-  const log = read(logPath);
-  assert.ok(log.includes('export function redactRequestForLog('), '缺少 redactRequestForLog');
-  assert.ok(log.includes('(redacted,len='), '缺少 (redacted,len=N) 替换');
-  assert.ok(log.includes('(truncated,total=') || log.includes('truncated,total'), '缺少 4000 截断标记');
-  assert.ok(log.includes('IMAGE_URL_MIN_LENGTH') && log.includes('LONG_TOKEN_MIN_LENGTH'), '缺少脱敏阈值常量');
+test('发送日志保留排障元数据', () => {
   const factory = read(path.join(REPO, 'packages', 'core_protocol', 'src', 'main', 'ets', 'ProtocolLayerFactory.ets'));
-  assert.ok(factory.includes('redactRequestForLog('), 'ProtocolLayerFactory 未调用 redactRequestForLog');
-  assert.ok(factory.includes('send body=') || factory.includes('send body'), '缺少发包脱敏日志输出');
-  console.log('  证据：RequestLog 纯逻辑 + (redacted,len=N)/truncated + ProtocolLayerFactory.send 调用');
+  assert.match(factory, /send protocol=.+bodyLen=.+elapsedMs=.+status=/);
+  assert.doesNotMatch(factory, /redactRequestForLog|send body=/);
 });
 
 // ---------------------------------------------------------------------------

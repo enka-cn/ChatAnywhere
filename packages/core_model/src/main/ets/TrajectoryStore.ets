@@ -8,12 +8,15 @@
  * 数据红线：append 永不物理删除历史；archive 只写标记，原文与检索索引都还在。
  */
 import { CanonicalItem, ConversationNode, NodeBrief } from './interfaces/ModelTypes';
-import { RdbRepositoryApi } from './interfaces/RepositoryApi';
+import { BranchSelection, RdbRepositoryApi } from './interfaces/RepositoryApi';
 import { TrajectoryApi } from './interfaces/TrajectoryApi';
 import { estimateNodeTokens } from './util/Tokens';
 import { newNodeId, newItemId } from './util/Ids';
 import {
   buildActivePath,
+  groupByParent,
+  memoryCheckpoint,
+  pickDefaultChild,
   resolveActiveLeafId,
   sortByCreated
 } from './util/TrajectoryLogic';
@@ -42,12 +45,15 @@ export class TrajectoryStore implements TrajectoryApi {
   // 写入 / 读取
   // ---------------------------------------------------------------------------
 
-  async append(node: ConversationNode): Promise<void> {
+  async append(node: ConversationNode, activate: boolean = false): Promise<void> {
     if (node === null || node === undefined) {
       throw new Error('追加消息失败：消息内容为空');
     }
-    await this.repo.saveNode(node);
+    await this.repo.saveNode(node, activate);
     this.putInIndex(node);
+    if (activate) {
+      this.rememberActiveChild(node.sessionId, node.parentId, node.nodeId);
+    }
   }
 
   async getNode(nodeId: string): Promise<ConversationNode | null> {
@@ -123,17 +129,35 @@ export class TrajectoryStore implements TrajectoryApi {
     } catch (e) {
       throw new Error(`切换分支失败：${(e as Error).message}`);
     }
+    this.rememberActiveChild(sessionId, parentId, childId);
+  }
+
+  async activatePath(sessionId: string, path: ConversationNode[]): Promise<void> {
+    const nodes = await this.sessionNodes(sessionId);
+    const children = groupByParent(nodes.filter((node: ConversationNode): boolean =>
+      memoryCheckpoint(node) === undefined));
+    const changes: BranchSelection[] = [];
+    let selected = await this.resolveRootActiveId(sessionId);
+    for (const node of path) {
+      const siblings = children.get(node.parentId ?? '') ?? [];
+      const explicit = siblings.find((candidate: ConversationNode): boolean => candidate.nodeId === selected);
+      const current = explicit ?? pickDefaultChild(siblings);
+      if (current?.nodeId !== node.nodeId) {
+        changes.push({ parentId: node.parentId, childId: node.nodeId });
+      }
+      selected = node.activeChildId ?? null;
+    }
+    if (changes.length > 0) {
+      await this.repo.setActivePath(sessionId, changes);
+      for (const change of changes) {
+        this.rememberActiveChild(sessionId, change.parentId, change.childId);
+      }
+    }
+  }
+
+  private rememberActiveChild(sessionId: string, parentId: string | null, childId: string): void {
     if (parentId === null) {
       this.rootActive.set(sessionId, childId);
-      if (this.rootBranch !== null) {
-        // RdbRepository 的 setActiveChild(null, …) 已写 sessions.active_root_id；
-        // 这里再走一次可让其它持久化实现保持一致（幂等）。
-        try {
-          await this.rootBranch.setActiveRootChildId(sessionId, childId);
-        } catch (e) {
-          // 根分支选择只是偏好，写失败不影响本次内存切换
-        }
-      }
       return;
     }
     const parent = this.findCached(parentId);
@@ -254,15 +278,10 @@ export class TrajectoryStore implements TrajectoryApi {
     if (this.rootBranch === null) {
       return null;
     }
-    try {
-      const fromDb = await this.rootBranch.getActiveRootChildId(sessionId);
-      if (fromDb !== null) {
-        this.rootActive.set(sessionId, fromDb);
-      }
-      return fromDb;
-    } catch (e) {
-      // 读根分支失败时按「最新根节点」兜底，不影响对话
-      return null;
+    const fromDb = await this.rootBranch.getActiveRootChildId(sessionId);
+    if (fromDb !== null) {
+      this.rootActive.set(sessionId, fromDb);
     }
+    return fromDb;
   }
 }

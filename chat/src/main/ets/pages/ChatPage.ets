@@ -11,8 +11,9 @@ import { common } from '@kit.AbilityKit';
 import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
+import { MAX_PDFS_PER_REQUEST, PdfAttachment } from '../util/PdfAttachment';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
-import { ConversationNode, SessionMeta, SourceRef } from '@app/core_model';
+import { ConversationNode, SearchHit, SessionMeta, SourceRef, newId } from '@app/core_model';
 import { ModelProfile, ThinkingLevel } from '@app/core_protocol';
 import { AppServices } from '../app/AppServices';
 import { Breakpoint, BreakpointWatcher } from '../app/Breakpoint';
@@ -43,6 +44,7 @@ const SHEET_ATTACH: string = 'attach';
 const SHEET_SKILLS: string = 'skills';
 const SHEET_SOURCES: string = 'sources';
 const SHEET_BRANCH: string = 'branch';
+const SHEET_MEMORY: string = 'memory';
 
 /** 侧栏入口目标。 */
 const NAV_CREATOR: number = 0;
@@ -127,8 +129,8 @@ function nodeAttachmentChips(node: ConversationNode): AttachmentChipView[] {
   const out: AttachmentChipView[] = [];
   for (const item of node.items) {
     if (item.kind === 'image') {
-      const uri: string = item.fileId === undefined ? '' : item.fileId;
-      out.push({ label: uri.length > 0 ? fileNameOf(uri) : '图片', icon: Icons.image });
+      out.push({ label: item.attachmentMissing === true ? '图片原件缺失' : (item.fallbackSummary ?? '图片'),
+        icon: Icons.image });
     } else if (item.kind === 'file_ref') {
       const uri: string = item.fileId === undefined ? '' : item.fileId;
       const isLink: boolean = item.mimeType !== undefined && item.mimeType === 'text/uri-list';
@@ -139,7 +141,8 @@ function nodeAttachmentChips(node: ConversationNode): AttachmentChipView[] {
       if (item.fallbackSummary !== undefined && item.fallbackSummary.length > 0) {
         label = item.fallbackSummary;
       }
-      out.push({ label: label.length > 0 ? label : '附件', icon: isLink ? Icons.link : Icons.file });
+      out.push({ label: item.attachmentMissing === true ? `${label} · 原件缺失` : label,
+        icon: isLink ? Icons.link : Icons.file });
     }
   }
   return out;
@@ -176,6 +179,16 @@ function fileNameOf(uri: string): string {
   return name.length > 0 ? name : '附件';
 }
 
+interface ComposerContent {
+  text: string;
+  attachments: AttachmentRef[];
+}
+
+interface ChatDraft extends ComposerContent {
+  editingId: string;
+  beforeEditing: ComposerContent | null;
+}
+
 @Entry
 @Component
 struct ChatPage {
@@ -185,7 +198,7 @@ struct ChatPage {
   @State private inputText: string = '';
   @State private editingNodeId: string = '';
   @State private notice: string = '';
-  @State private hiddenError: string = '';
+  @State private hiddenErrorId: number = -1;
 
   // 响应式布局
   @State private unfolded: boolean = false;
@@ -201,14 +214,16 @@ struct ChatPage {
 
   // 单实例半模态（按模式切换内容，避免同一页面多个 bindSheet 抢状态）
   @State private sheetOpen: boolean = false;
+  @State private historySummary: string = '';
   @State private sheetMode: string = SHEET_PERSONA;
 
   // 数据
   @State private sessions: SessionMeta[] = [];
+  @State private moreSessions: boolean = false;
   @State private profiles: ModelProfile[] = [];
   @State private personas: PersonaProfile[] = [];
   @State private activePersonaId: string = '';
-  @State private branchInfos: BranchInfo[] = [];
+  @State private branchInfos: Map<string, BranchInfo> = new Map<string, BranchInfo>();
   @State private branchOptions: BranchOption[] = [];
   @State private branchParentId: string = '';
   @State private pendingAttachments: AttachmentRef[] = [];
@@ -217,6 +232,12 @@ struct ChatPage {
   @State private inputFocused: boolean = false;
 
   private runtime: ChatRuntime = getChatRuntimeConcrete();
+  private loadedNodes: ConversationNode[] | null = null;
+  private sessionLimit: number = 50;
+  private sessionLoadRevision: number = 0;
+  @State private changingSession: boolean = false;
+  private drafts: Map<string, ChatDraft> = new Map<string, ChatDraft>();
+  private beforeEditing: ComposerContent | null = null;
   private scroller: Scroller = new Scroller();
   private dataSource: MessageDataSource = new MessageDataSource();
   private subId: number = -1;
@@ -224,8 +245,7 @@ struct ChatPage {
   private autoFollow: boolean = true;
   private busyScroll: boolean = false;
   private noticeTimer: number = -1;
-  private branchSignature: string = '';
-  private branchRefreshing: boolean = false;
+  private branchRevision: number = 0;
 
   aboutToAppear(): void {
     this.subId = this.runtime.subscribe((snapshot: RuntimeSnapshot) => {
@@ -331,11 +351,21 @@ struct ChatPage {
   }
 
   private async refreshSessions(): Promise<void> {
+    const revision = ++this.sessionLoadRevision;
     try {
-      this.sessions = await this.runtime.listSessions();
+      const sessions = await this.runtime.listSessions(this.sessionLimit + 1);
+      if (revision === this.sessionLoadRevision) {
+        this.moreSessions = sessions.length > this.sessionLimit;
+        this.sessions = sessions.slice(0, this.sessionLimit);
+      }
     } catch (e) {
-      this.sessions = [];
+      this.toast('无法刷新对话列表');
     }
+  }
+
+  private loadMoreSessions(): void {
+    this.sessionLimit += 50;
+    this.refreshSessions();
   }
 
   private applySnapshot(snapshot: RuntimeSnapshot): void {
@@ -358,6 +388,10 @@ struct ChatPage {
 
   private syncNodes(): void {
     const list: ConversationNode[] = this.runtime.nodes();
+    if (list === this.loadedNodes) {
+      return;
+    }
+    this.loadedNodes = list;
     if (list.length === this.nodes.length) {
       let same: boolean = true;
       for (let i = 0; i < list.length; i++) {
@@ -374,75 +408,52 @@ struct ChatPage {
     }
     this.nodes = list.slice();
     this.dataSource.update(this.nodes);
-    this.refreshBranchesIfNeeded();
+    this.refreshBranches();
     if (this.autoFollow) {
       this.scrollToBottomSoon();
     }
   }
 
-  /** 只在节点结构变化时重算分支信息（避免每个流式帧都查库）。 */
-  private refreshBranchesIfNeeded(): void {
-    let sign: string = '';
-    for (const node of this.nodes) {
-      if (node.role === 'assistant') {
-        sign += `${node.nodeId},`;
-      }
-    }
-    if (sign === this.branchSignature || this.branchRefreshing) {
+  private async refreshBranches(): Promise<void> {
+    const revision = ++this.branchRevision;
+    const sessionId = this.snapshot.sessionId;
+    const candidates = this.nodes.filter((node: ConversationNode): boolean => node.role === 'assistant');
+    if (candidates.length === 0) {
+      this.branchInfos = new Map<string, BranchInfo>();
       return;
     }
-    this.branchSignature = sign;
-    this.refreshBranches();
-  }
-
-  private async refreshBranches(): Promise<void> {
-    this.branchRefreshing = true;
-    const infos: BranchInfo[] = [];
+    const infos = new Map<string, BranchInfo>();
     try {
-      for (const node of this.nodes) {
-        if (node.role !== 'assistant') {
+      const groups = await this.runtime.branchOptions(sessionId,
+        candidates.map((node: ConversationNode): string => node.nodeId));
+      if (revision !== this.branchRevision || sessionId !== this.runtime.currentSessionId()) {
+        return;
+      }
+      for (const node of candidates) {
+        const options = groups.get(node.nodeId);
+        if (options === undefined) {
           continue;
         }
-        try {
-          const options: BranchOption[] = await this.runtime.branches(node.nodeId);
-          if (options.length <= 1) {
-            continue;
-          }
-          const sorted: BranchOption[] = options.slice();
-          sorted.sort((a: BranchOption, b: BranchOption): number => a.createdAt - b.createdAt);
-          let activeIndex: number = 0;
-          for (let i = 0; i < sorted.length; i++) {
-            if (sorted[i].active) {
-              activeIndex = i;
-              break;
-            }
-          }
-          const info: BranchInfo = {
-            nodeId: node.nodeId,
-            parentId: node.parentId === null ? '' : node.parentId,
-            count: sorted.length,
-            index: activeIndex + 1,
-            prevChildId: sorted[activeIndex > 0 ? activeIndex - 1 : activeIndex].childId,
-            nextChildId: sorted[activeIndex < sorted.length - 1 ? activeIndex + 1 : activeIndex].childId
-          };
-          infos.push(info);
-        } catch (e) {
-          // 单条分支读取失败不影响其它消息
-        }
+        const index = options.findIndex((option: BranchOption): boolean => option.active);
+        infos.set(node.nodeId, {
+          nodeId: node.nodeId,
+          parentId: node.parentId ?? '',
+          count: options.length,
+          index: index + 1,
+          prevChildId: options[Math.max(0, index - 1)].childId,
+          nextChildId: options[Math.min(options.length - 1, index + 1)].childId
+        });
       }
       this.branchInfos = infos;
-    } finally {
-      this.branchRefreshing = false;
+    } catch (e) {
+      if (revision === this.branchRevision && sessionId === this.runtime.currentSessionId()) {
+        this.branchInfos = new Map<string, BranchInfo>();
+      }
     }
   }
 
   private branchInfoFor(nodeId: string): BranchInfo | null {
-    for (const info of this.branchInfos) {
-      if (info.nodeId === nodeId) {
-        return info;
-      }
-    }
-    return null;
+    return this.branchInfos.get(nodeId) ?? null;
   }
 
   private branchLabel(nodeId: string): string {
@@ -468,7 +479,6 @@ struct ChatPage {
     }
     const target: string = forward ? info.nextChildId : info.prevChildId;
     this.runtime.switchBranch(info.parentId, target);
-    this.branchSignature = '';
   }
 
   private scrollToBottomSoon(): void {
@@ -478,6 +488,9 @@ struct ChatPage {
     this.busyScroll = true;
     setTimeout(() => {
       this.busyScroll = false;
+      if (!this.autoFollow) {
+        return;
+      }
       try {
         this.scroller.scrollEdge(Edge.Bottom);
       } catch (e) {
@@ -530,28 +543,74 @@ struct ChatPage {
 
   private async newChat(): Promise<void> {
     this.setDrawerOpen(false);
-    this.editingNodeId = '';
-    this.inputText = '';
-    this.pendingAttachments = [];
-    await this.runtime.newSession();
-    await this.refreshSessions();
-    await this.refreshPersonas();
-    this.applySnapshot(this.runtime.snapshot());
-    this.scrollToBottomSoon();
+    await this.changeChat(async (): Promise<void> => {
+      await this.runtime.newSession();
+    });
   }
 
   private async openSession(sessionId: string): Promise<void> {
     this.setDrawerOpen(false);
-    this.editingNodeId = '';
-    this.inputText = '';
-    this.pendingAttachments = [];
+    await this.changeChat(() => this.runtime.openSession(sessionId));
+  }
+
+  private async openHistoryHit(hit: SearchHit): Promise<void> {
+    this.setDrawerOpen(false);
+    await this.changeChat(async (): Promise<void> => {
+      const summary = await this.runtime.openHistoryHit(hit);
+      if (summary !== null) {
+        this.historySummary = summary;
+        this.openSheet(SHEET_MEMORY);
+      }
+    }, hit.nodeId);
+  }
+
+  private async changeChat(open: () => Promise<void>, targetNodeId: string = ''): Promise<void> {
+    if (this.changingSession) {
+      return;
+    }
+    this.changingSession = true;
+    const previousId = this.runtime.currentSessionId();
     this.sourcePaneOpen = false;
     this.sourceNodeId = '';
-    await this.runtime.openSession(sessionId);
-    await this.refreshSessions();
-    await this.refreshPersonas();
-    this.applySnapshot(this.runtime.snapshot());
-    this.scrollToBottomSoon();
+    this.autoFollow = targetNodeId.length === 0;
+    try {
+      await open();
+      await this.refreshSessions();
+      await this.refreshPersonas();
+      this.applySnapshot(this.runtime.snapshot());
+      const index = this.nodes.findIndex((node: ConversationNode) => node.nodeId === targetNodeId);
+      if (index >= 0) {
+        this.autoFollow = false;
+        setTimeout((): void => {
+          if (!this.changingSession && this.nodes[index]?.nodeId === targetNodeId) {
+            this.scroller.scrollToIndex(index, false, ScrollAlign.CENTER);
+          }
+        }, 32);
+      } else {
+        this.autoFollow = true;
+        this.scrollToBottomSoon();
+      }
+    } catch (e) {
+      this.toast((e as Error).message);
+    } finally {
+      const currentId = this.runtime.currentSessionId();
+      if (previousId !== currentId) {
+        if (this.inputText.length > 0 || this.pendingAttachments.length > 0 || this.beforeEditing !== null) {
+          this.drafts.set(previousId, {
+            text: this.inputText, editingId: this.editingNodeId, attachments: this.pendingAttachments,
+            beforeEditing: this.beforeEditing
+          });
+        } else {
+          this.drafts.delete(previousId);
+        }
+        const draft = this.drafts.get(currentId);
+        this.inputText = draft?.text ?? '';
+        this.editingNodeId = draft?.editingId ?? '';
+        this.pendingAttachments = draft?.attachments ?? [];
+        this.beforeEditing = draft?.beforeEditing ?? null;
+      }
+      this.changingSession = false;
+    }
   }
 
   private async renameSession(sessionId: string, title: string): Promise<void> {
@@ -564,8 +623,16 @@ struct ChatPage {
   }
 
   private async deleteSession(sessionId: string): Promise<void> {
+    if (this.changingSession) {
+      return;
+    }
     try {
-      await this.runtime.deleteSession(sessionId);
+      if (sessionId === this.runtime.currentSessionId()) {
+        await this.changeChat(() => this.runtime.deleteSession(sessionId));
+      } else {
+        await this.runtime.deleteSession(sessionId);
+      }
+      this.drafts.delete(sessionId);
       await this.refreshSessions();
       await this.refreshPersonas();
       this.applySnapshot(this.runtime.snapshot());
@@ -594,16 +661,9 @@ struct ChatPage {
     }
   }
 
-  private goSettings(): void {
-    const params: SettingsPageParams = { from: 'chat' };
-    this.getUIContext().getRouter().pushUrl({ url: RouteUrls.SETTINGS, params: params }).catch(() => {
-      this.toast('打开失败');
-    });
-  }
-
   /** 无模型 / 模型胶囊半模态：直达设置「模型与密钥」拉取真实模型。 */
   private goSettingsModels(): void {
-    const params: SettingsPageParams = { from: 'chat', category: 'models' };
+    const params: SettingsPageParams = { from: 'chat', category: 'models', providerId: this.snapshot.providerId };
     this.getUIContext().getRouter().pushUrl({ url: RouteUrls.SETTINGS, params: params }).catch(() => {
       this.toast('打开失败');
     });
@@ -673,7 +733,7 @@ struct ChatPage {
   // 附件
   // -------------------------------------------------------------------------
 
-  private addAttachment(uri: string, kind: string): void {
+  private addAttachment(uri: string, kind: string, originalName: string = '', mimeType: string = ''): void {
     if (uri.length === 0) {
       return;
     }
@@ -682,15 +742,14 @@ struct ChatPage {
         return;
       }
     }
-    const id: string = `att_${Date.now()}_${this.pendingAttachments.length}`;
-    const name: string = kind === 'link' ? hostOf(uri) : fileNameOf(uri);
-    // 图片统一由 ImageEncoder 压成 JPEG，mimeType 固定 image/jpeg；其它类型留空由运行时推断。
+    const id: string = newId('att');
+    const name: string = originalName.length > 0 ? originalName : (kind === 'link' ? hostOf(uri) : fileNameOf(uri));
     const ref: AttachmentRef = {
       id: id,
       name: name,
       kind: kind,
       uri: uri,
-      mimeType: kind === 'image' ? 'image/jpeg' : ''
+      mimeType: kind === 'image' ? 'image/jpeg' : mimeType
     };
     this.pendingAttachments = this.pendingAttachments.concat([ref]);
   }
@@ -745,10 +804,19 @@ struct ChatPage {
       const context = AppServices.get().requireContext();
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
       const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
-      options.maxSelectNumber = 5;
+      options.maxSelectNumber = MAX_PDFS_PER_REQUEST;
       const uris: string[] = await documentPicker.select(options);
       for (const uri of uris) {
-        this.addAttachment(uri, 'file');
+        const name = fileNameOf(uri);
+        if (name.toLowerCase().endsWith('.pdf')) {
+          try {
+            this.addAttachment(await PdfAttachment.import(uri, context), 'file', name, 'application/pdf');
+          } catch (e) {
+            this.toast((e as Error).message);
+          }
+        } else {
+          this.addAttachment(uri, 'file');
+        }
       }
       this.sheetOpen = false;
     } catch (e) {
@@ -766,58 +834,67 @@ struct ChatPage {
     return Icons.file;
   }
 
+  private canReadDocument(attachment: AttachmentRef): boolean {
+    return this.snapshot.providerId === 'anthropic' && attachment.mimeType === 'application/pdf';
+  }
+
   // -------------------------------------------------------------------------
   // 发送 / 停止 / 编辑
   // -------------------------------------------------------------------------
 
   private async onSendOrStop(): Promise<void> {
-    if (this.snapshot.streaming) {
+    if (this.changingSession) {
+      return;
+    }
+    if (this.snapshot.generating) {
       this.runtime.stop();
       return;
     }
-    const text: string = this.inputText.trim();
-    if (text.length === 0) {
-      if (this.pendingAttachments.length > 0) {
-        this.toast('补一句话再发送');
-      }
+    const draft = this.inputText;
+    const text = draft.trim();
+    const editingId = this.editingNodeId;
+    const attachments = this.pendingAttachments.slice();
+    if (text.length === 0 && attachments.length === 0) {
       return;
     }
-    if (!this.snapshot.hasModel) {
-      // 没有可用模型：输入与附件都保留，交给运行时给中文引导（不在这里堆教程）。
-      const pending: AttachmentRef[] = this.pendingAttachments.slice();
-      try {
-        if (pending.length > 0) {
-          await this.runtime.send(text, pending);
-        } else {
-          await this.runtime.send(text);
-        }
-      } catch (e) {
-        // 运行时会写 errorMessage
-      }
-      return;
-    }
-    if (!this.snapshot.hasApiKey) {
-      this.goSettings();
+    if (!this.snapshot.hasModel || !this.snapshot.hasApiKey) {
+      this.goSettingsModels();
       return;
     }
     if (this.runtime.isBusy()) {
       this.toast('稍等一下');
       return;
     }
-    const editingId: string = this.editingNodeId;
-    const attachments: AttachmentRef[] = this.pendingAttachments.slice();
-    this.inputText = '';
-    this.editingNodeId = '';
+    const documents = attachments.filter((item: AttachmentRef): boolean => item.kind === 'file');
+    if (documents.some((item: AttachmentRef): boolean => !this.canReadDocument(item))) {
+      this.toast('当前模型无法读取本地文档，请移除文档并粘贴需要分析的内容');
+      return;
+    }
+    if (documents.length > MAX_PDFS_PER_REQUEST) {
+      this.toast('每条消息最多附加 3 份 PDF');
+      return;
+    }
+    const clearSavedDraft = (): void => {
+      if (editingId.length > 0) {
+        if (this.editingNodeId === editingId && this.inputText === draft &&
+          this.pendingAttachments.length === attachments.length &&
+          this.pendingAttachments.every((item: AttachmentRef, i: number): boolean => item.id === attachments[i].id)) {
+          this.cancelEdit();
+        }
+        return;
+      }
+      if (this.inputText === draft && this.editingNodeId === editingId) {
+        this.inputText = '';
+        this.editingNodeId = '';
+      }
+      this.pendingAttachments = this.pendingAttachments.filter((pending: AttachmentRef): boolean =>
+        !attachments.some((saved: AttachmentRef): boolean => saved.id === pending.id));
+    };
     try {
       if (editingId.length > 0) {
-        // 编辑历史提问不走附件（附件属于新消息），待发附件保留给下一条消息。
-        await this.runtime.editUserNode(editingId, text);
-      } else if (attachments.length > 0) {
-        this.pendingAttachments = [];
-        await this.runtime.send(text, attachments);
+        await this.runtime.editUserNode(editingId, text, clearSavedDraft, attachments);
       } else {
-        this.pendingAttachments = [];
-        await this.runtime.send(text);
+        await this.runtime.send(text, attachments, clearSavedDraft);
       }
     } catch (e) {
       this.toast('发送失败');
@@ -841,26 +918,59 @@ struct ChatPage {
   }
 
   private startEdit(node: ConversationNode): void {
+    if (this.editingNodeId.length === 0) {
+      this.beforeEditing = { text: this.inputText, attachments: this.pendingAttachments };
+    }
     this.menuNodeId = '';
     this.editingNodeId = node.nodeId;
     this.inputText = nodeText(node);
+    const attachments: AttachmentRef[] = [];
+    for (const item of node.items) {
+      const uri = item.fileId ?? item.dataUrl ?? '';
+      if ((item.kind === 'image' || item.kind === 'file_ref') && item.attachmentMissing !== true && uri.length > 0) {
+        const kind = item.mimeType === 'text/uri-list' ? 'link' : (item.kind === 'image' ? 'image' : 'file');
+        attachments.push({ id: item.id, uri: uri, kind: kind, name: item.fallbackSummary ?? fileNameOf(uri),
+          mimeType: item.mimeType });
+      }
+    }
+    this.pendingAttachments = attachments;
   }
 
   private cancelEdit(): void {
     this.editingNodeId = '';
-    this.inputText = '';
+    this.inputText = this.beforeEditing?.text ?? '';
+    this.pendingAttachments = this.beforeEditing?.attachments ?? [];
+    this.beforeEditing = null;
+  }
+
+  private replaceLastAttachment(): void {
+    const target = this.nodes.find((node: ConversationNode): boolean =>
+      node.nodeId === this.snapshot.attachmentNodeId && node.role === 'user');
+    if (target !== undefined) {
+      this.startEdit(target);
+      this.pendingAttachments = this.pendingAttachments.filter((item: AttachmentRef): boolean =>
+        item.id !== this.snapshot.attachmentItemId);
+      this.openSheet(SHEET_ATTACH);
+    }
   }
 
   private async openBranches(node: ConversationNode): Promise<void> {
     this.menuNodeId = '';
-    const options: BranchOption[] = await this.runtime.branches(node.nodeId);
-    if (options.length <= 1) {
-      this.toast('暂无其它分支');
-      return;
+    try {
+      const options: BranchOption[] = await this.runtime.branches(node.nodeId);
+      if (this.changingSession || node.sessionId !== this.runtime.currentSessionId()) {
+        return;
+      }
+      if (options.length <= 1) {
+        this.toast('暂无其它分支');
+        return;
+      }
+      this.branchOptions = options;
+      this.branchParentId = node.parentId ?? '';
+      this.openSheet(SHEET_BRANCH);
+    } catch (e) {
+      this.toast('暂时无法读取分支，请重试');
     }
-    this.branchOptions = options;
-    this.branchParentId = node.parentId === null ? '' : node.parentId;
-    this.openSheet(SHEET_BRANCH);
   }
 
   private menuElementsFor(node: ConversationNode): MenuElement[] {
@@ -918,9 +1028,10 @@ struct ChatPage {
       if (!this.unfolded || this.sidebarCollapsed) {
         IconBtn({
           icon: Icons.panelOpen,
+          actionName: '打开对话列表',
           iconSize: Layout.iconM,
           iconColor: Theme.iconSecondary,
-          btnSize: 34,
+          btnSize: 44,
           bgColor: Theme.bgSurface,
           radius: Layout.radiusM,
           onTap: () => {
@@ -971,9 +1082,10 @@ struct ChatPage {
       })
       IconBtn({
         icon: Icons.newChat,
+        actionName: '新建对话',
         iconSize: Layout.iconM,
         iconColor: Theme.iconSecondary,
-        btnSize: 34,
+        btnSize: 44,
         bgColor: Theme.bgSurface,
         radius: Layout.radiusM,
         onTap: () => {
@@ -1113,9 +1225,10 @@ struct ChatPage {
       Row({ space: 2 }) {
         IconBtn({
           icon: Icons.back,
+          actionName: '上一条回答',
           iconSize: Layout.fontSmall,
           iconColor: Theme.textSecondary,
-          btnSize: 22,
+          btnSize: 44,
           radius: Layout.radiusS,
           btnDisabled: !this.branchCanGo(node.nodeId, false),
           onTap: () => {
@@ -1123,14 +1236,16 @@ struct ChatPage {
           }
         })
         Text(this.branchLabel(node.nodeId))
+          .accessibilityText(`回答分支 ${this.branchLabel(node.nodeId)}`)
           .fontSize(Layout.fontSmall)
           .fontFamily('monospace')
           .fontColor(Theme.textSecondary)
         IconBtn({
           icon: Icons.chevronRight,
+          actionName: '下一条回答',
           iconSize: Layout.fontSmall,
           iconColor: Theme.textSecondary,
-          btnSize: 22,
+          btnSize: 44,
           radius: Layout.radiusS,
           btnDisabled: !this.branchCanGo(node.nodeId, true),
           onTap: () => {
@@ -1138,7 +1253,7 @@ struct ChatPage {
           }
         })
       }
-      .height(26)
+      .height(44)
       .padding({ left: 4, right: 4 })
       .borderRadius(Layout.radiusS)
       .backgroundColor(Theme.bgSurface)
@@ -1150,9 +1265,10 @@ struct ChatPage {
     Row({ space: 4 }) {
       IconBtn({
         icon: Icons.copy,
+        actionName: '复制回答',
         iconSize: Layout.iconS,
         iconColor: Theme.textTertiary,
-        btnSize: 30,
+        btnSize: 44,
         radius: Layout.radiusS,
         onTap: () => {
           this.copyText(nodeText(node));
@@ -1160,9 +1276,10 @@ struct ChatPage {
       })
       IconBtn({
         icon: Icons.retry,
+        actionName: '重新生成回答',
         iconSize: Layout.iconS,
         iconColor: Theme.textTertiary,
-        btnSize: 30,
+        btnSize: 44,
         radius: Layout.radiusS,
         onTap: () => {
           this.runtime.regenerateNode(node.nodeId);
@@ -1273,7 +1390,8 @@ struct ChatPage {
               SymbolGlyph(this.attachIcon(attachment.kind))
                 .fontSize(Layout.iconS)
                 .fontColor([Theme.textSecondary])
-              Text(attachment.name)
+              Text(attachment.kind === 'file' && !this.canReadDocument(attachment) ?
+                `${attachment.name} · 无法读取` : attachment.name)
                 .fontSize(Layout.fontCaption)
                 .fontColor(Theme.textPrimary)
                 .maxLines(1)
@@ -1281,6 +1399,7 @@ struct ChatPage {
                 .constraintSize({ maxWidth: 140 })
               IconBtn({
                 icon: Icons.close,
+                actionName: `移除 ${attachment.name}`,
                 iconSize: 12,
                 iconColor: Theme.textTertiary,
                 btnSize: 20,
@@ -1405,7 +1524,7 @@ struct ChatPage {
       if (!this.snapshot.hasModel) {
         Row({ space: 6 }) {
           SymbolGlyph(Icons.model).fontSize(Layout.fontCaption).fontColor([Theme.warning])
-          Text('还没有可用模型 · 去设置拉取')
+          Text('请选择可用的服务商与模型')
             .fontSize(Layout.fontCaption)
             .fontColor(Theme.warning)
         }
@@ -1424,13 +1543,14 @@ struct ChatPage {
         .width('100%')
         .padding({ bottom: 6 })
         .onClick(() => {
-          this.goSettings();
+          this.goSettingsModels();
         })
       }
 
       Row({ space: 6 }) {
         IconBtn({
           icon: Icons.attach,
+          actionName: '添加附件',
           iconSize: Layout.iconL,
           iconColor: Theme.iconSecondary,
           btnSize: 36,
@@ -1477,11 +1597,13 @@ struct ChatPage {
         }
 
         IconBtn({
-          icon: this.snapshot.streaming ? Icons.stop : Icons.send,
+          icon: this.snapshot.generating ? Icons.stop : Icons.send,
+          actionName: this.snapshot.generating ? '停止生成' : '发送消息',
           iconSize: Layout.iconM,
           iconColor: Theme.textOnBrand,
-          btnSize: 36,
-          bgColor: this.snapshot.streaming ? Theme.danger
+          btnSize: 44,
+          btnDisabled: this.changingSession || (!this.snapshot.generating && this.snapshot.historyError.length > 0),
+          bgColor: this.snapshot.generating ? Theme.danger
             : (this.canSend() ? Theme.brand : Theme.toggleOff),
           radius: Layout.radiusPill,
           onTap: () => {
@@ -1602,19 +1724,37 @@ struct ChatPage {
           onClose: () => {
           }
         })
+      } else if (this.sheetMode === SHEET_MEMORY) {
+        Column({ space: Layout.s3 }) {
+          Text('对话记忆摘要')
+            .fontSize(Layout.fontTitle)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.textPrimary)
+            .width('100%')
+          Scroll() {
+            Text(this.historySummary)
+              .fontSize(Layout.fontChat)
+              .lineHeight(Layout.lineChat)
+              .fontColor(Theme.textPrimary)
+              .width('100%')
+          }.layoutWeight(1).width('100%')
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ top: Layout.s5, left: Layout.pagePadding, right: Layout.pagePadding, bottom: Layout.s3 })
       } else {
         BranchSelector({
           options: this.branchOptions,
           onPick: (childId: string) => {
             this.sheetOpen = false;
             this.runtime.switchBranch(this.branchParentId, childId);
-            this.branchSignature = '';
           }
         })
       }
       // 统一自定义关闭按钮（与各内容标题行垂直居中；系统关闭按钮已 showClose:false）
       IconBtn({
         icon: Icons.close,
+        actionName: '关闭',
         iconSize: 14,
         iconColor: Theme.iconSecondary,
         btnSize: 28,
@@ -1641,6 +1781,9 @@ struct ChatPage {
   drawerForFolded() {
     SessionDrawer({
       sessions: this.sessions,
+      hasMore: this.moreSessions,
+      onMore: () => this.loadMoreSessions(),
+      onHit: (hit: SearchHit) => this.openHistoryHit(hit),
       currentSessionId: this.snapshot.sessionId,
       folded: true,
       onNewChat: () => {
@@ -1670,6 +1813,9 @@ struct ChatPage {
   sidebarForUnfolded() {
     SessionDrawer({
       sessions: this.sessions,
+      hasMore: this.moreSessions,
+      onMore: () => this.loadMoreSessions(),
+      onHit: (hit: SearchHit) => this.openHistoryHit(hit),
       currentSessionId: this.snapshot.sessionId,
       folded: false,
       onNewChat: () => {
@@ -1728,8 +1874,12 @@ struct ChatPage {
     .justifyContent(FlexAlign.Center)
   }
 
+  private isCurrentError(sessionId: string, errorId: number): boolean {
+    return !this.changingSession && this.runtime.currentSessionId() === sessionId && this.snapshot.errorId === errorId;
+  }
+
   @Builder
-  errorRow() {
+  errorRow(sessionId: string, errorId: number) {
     Row({ space: Layout.s2 }) {
       SymbolGlyph(Icons.warnCircle).fontSize(Layout.iconS).fontColor([Theme.danger])
       Text(this.snapshot.errorMessage)
@@ -1738,11 +1888,41 @@ struct ChatPage {
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
+      if (this.snapshot.errorCode === 'http_401' || this.snapshot.errorCode === 'http_403') {
+        Text('检查密钥')
+          .fontSize(Layout.fontCaption)
+          .fontColor(Theme.brand)
+          .onClick(() => {
+            if (this.isCurrentError(sessionId, errorId)) {
+              this.goSettingsModels();
+            }
+          })
+      } else if (this.snapshot.errorCode === 'attachment_read') {
+        Button('重选附件')
+          .onClick(() => {
+            if (this.isCurrentError(sessionId, errorId)) {
+              this.replaceLastAttachment();
+            }
+          })
+      } else if (!this.snapshot.generating && this.snapshot.hasApiKey && this.nodes.length > 0 &&
+        (this.snapshot.errorRetriable || (this.nodes[this.nodes.length - 1].role === 'user' &&
+          this.inputText.trim().length === 0))) {
+        Text('重新生成')
+          .fontSize(Layout.fontCaption)
+          .fontColor(Theme.brand)
+          .onClick(() => {
+            if (this.isCurrentError(sessionId, errorId)) {
+              this.runtime.retryLast();
+            }
+          })
+      }
       Text('知道了')
         .fontSize(Layout.fontCaption)
         .fontColor(Theme.textTertiary)
         .onClick(() => {
-          this.hiddenError = this.snapshot.errorMessage;
+          if (this.isCurrentError(sessionId, errorId)) {
+            this.hiddenErrorId = errorId;
+          }
         })
     }
     .width('100%')
@@ -1750,6 +1930,17 @@ struct ChatPage {
     .borderRadius(Layout.radiusM)
     .backgroundColor(Theme.dangerSubtle)
     .margin({ left: Layout.pagePadding, right: Layout.pagePadding, top: Layout.s2 })
+  }
+
+  @Builder
+  historyErrorRow() {
+    Row({ space: Layout.s2 }) {
+      Text(this.snapshot.historyError).fontSize(Layout.fontSmall).layoutWeight(1)
+      Button('重试读取').onClick(() => this.runtime.retryHistory())
+    }
+    .width('100%')
+    .padding(Layout.s3)
+    .backgroundColor(Theme.dangerSubtle)
   }
 
   @Builder
@@ -1812,14 +2003,24 @@ struct ChatPage {
 
         Column() {
           this.topBar()
+          if (this.changingSession && this.runtime.isBusy()) {
+            Text('正在切换对话…').fontSize(Layout.fontSmall).fontColor(Theme.textSecondary).padding(Layout.s2)
+          }
+          if (this.ready && this.snapshot.historyError.length > 0) {
+            this.historyErrorRow()
+          }
           if (this.ready && this.snapshot.errorMessage.length > 0
-            && this.snapshot.errorMessage !== this.hiddenError) {
-            this.errorRow()
+            && this.snapshot.errorId !== this.hiddenErrorId) {
+            this.errorRow(this.snapshot.sessionId, this.snapshot.errorId)
           }
           if (!this.ready) {
             this.loadingState()
           } else if (this.nodes.length === 0 && !this.snapshot.streaming) {
-            this.emptyState()
+            if (this.snapshot.historyError.length === 0) {
+              this.emptyState()
+            } else {
+              Blank().layoutWeight(1)
+            }
           } else {
             this.messageList()
           }

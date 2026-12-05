@@ -11,7 +11,7 @@ import { ModelRegistryApi } from './ModelRegistryApi';
 export interface SessionRepositoryApi {
   createSession(title: string, modelId: string, providerId: string): Promise<SessionMeta>;
 
-  listSessions(limit?: number): Promise<SessionMeta[]>;
+  listSessions(limit?: number, offset?: number, title?: string): Promise<SessionMeta[]>;
 
   getSession(sessionId: string): Promise<SessionMeta | null>;
 
@@ -23,10 +23,15 @@ export interface SessionRepositoryApi {
   touchSession(sessionId: string, totalTokens?: number): Promise<void>;
 }
 
+export interface BranchSelection {
+  parentId: string | null;
+  childId: string;
+}
+
 /** 节点轨迹的原子存取（append-only）。 */
 export interface NodeRepositoryApi {
   /** 追加一个节点。nodeId 已存在时视为更新（用于流式完成后的最终化）。 */
-  saveNode(node: ConversationNode): Promise<void>;
+  saveNode(node: ConversationNode, activate?: boolean): Promise<void>;
 
   loadNode(nodeId: string): Promise<ConversationNode | null>;
 
@@ -38,6 +43,9 @@ export interface NodeRepositoryApi {
 
   /** 记录 parent 的激活子节点（分支切换）。 */
   setActiveChild(sessionId: string, parentId: string | null, childId: string): Promise<void>;
+
+  /** 在同一事务中更新一条历史路径上发生变化的分支。 */
+  setActivePath(sessionId: string, changes: BranchSelection[]): Promise<void>;
 
   /** 归档（压缩后保留原文）。 */
   archiveNodes(nodeIds: string[]): Promise<void>;
@@ -53,6 +61,7 @@ export interface NodeRepositoryApi {
 export interface SearchHit {
   nodeId: string;
   sessionId: string;
+  sessionTitle?: string;
   /** 命中片段（高亮标记由 UI 处理）。 */
   snippet: string;
   /** BM25 相关度，越大越相关。 */

@@ -35,6 +35,7 @@ export interface SettingsPageParams {
   from: string;
   /** v3：直接打开某个设置分类（personas / models / memory / sync）。 */
   category?: string;
+  providerId?: string;
 }
 
 /** 从 router.getParams() 安全提取。 */

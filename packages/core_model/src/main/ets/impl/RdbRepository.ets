@@ -18,6 +18,7 @@ import { ConversationNode, NodeBrief, SessionMeta } from '../interfaces/ModelTyp
 import {
   RdbRepositoryApi,
   SearchHit,
+  BranchSelection,
   SkillRecord,
   SkillSnapshot
 } from '../interfaces/RepositoryApi';
@@ -178,6 +179,11 @@ const COL_SESSION: string =
   'session_id, title, created_at, updated_at, model_id, provider_id, pinned, node_count, total_tokens';
 
 const COL_NODE_JSON: string = 'node_json';
+const COL_NODE_WITH_STATE: string = 'node_json, active_child_id, archived';
+const SQL_INSERT_ARCHIVE_NODE: string = SQL_UPSERT_NODE.substring(0, SQL_UPSERT_NODE.indexOf('ON CONFLICT'));
+const SQL_LOAD_SESSION_NODES: string =
+  `SELECT ${COL_NODE_WITH_STATE} FROM nodes WHERE session_id = ? ORDER BY created_at ASC, node_id ASC`;
+const ARCHIVE_PAGE_SIZE: number = 200;
 
 const COL_SKILL: string = 'skill_id, version, enabled, manifest_json, updated_at';
 
@@ -460,23 +466,25 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
     return meta;
   }
 
-  async listSessions(limit?: number): Promise<SessionMeta[]> {
+  async listSessions(limit?: number, offset: number = 0, title: string = ''): Promise<SessionMeta[]> {
     const store = this.requireStore();
     const max = limit !== undefined && limit > 0 ? limit : 200;
     const out: SessionMeta[] = [];
     let rs: relationalStore.ResultSet | null = null;
     try {
-      rs = await store.querySql(
-        `SELECT ${COL_SESSION} FROM sessions ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
-        [max]
-      );
+      const titleQuery = title.trim();
+      const filter = titleQuery.length > 0 ? 'WHERE instr(lower(title), lower(?)) > 0' : '';
+      const args: relationalStore.ValueType[] = titleQuery.length > 0
+        ? [titleQuery, max, Math.max(0, offset)] : [max, Math.max(0, offset)];
+      rs = await store.querySql(`SELECT ${COL_SESSION} FROM sessions ${filter}
+        ORDER BY pinned DESC, updated_at DESC, session_id DESC LIMIT ? OFFSET ?`, args);
       while (rs.goToNextRow()) {
         out.push(this.sessionFromRow(rs));
       }
     } catch (e) {
       this.lastError = `读取会话列表失败：${(e as Error).message}`;
       hilog.error(DOMAIN, TAG, 'listSessions failed: %{public}s', (e as Error).message);
-      return [];
+      throw new Error(this.lastError);
     } finally {
       if (rs !== null) {
         rs.close();
@@ -491,13 +499,16 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
     try {
       rs = await store.querySql(`SELECT ${COL_SESSION} FROM sessions WHERE session_id = ?`, [sessionId]);
       if (!rs.goToNextRow()) {
+        if (rs.rowCount !== 0) {
+          throw new Error('会话信息未读取完整');
+        }
         return null;
       }
       return this.sessionFromRow(rs);
     } catch (e) {
       this.lastError = `读取会话失败：${(e as Error).message}`;
       hilog.error(DOMAIN, TAG, 'getSession failed: %{public}s', (e as Error).message);
-      return null;
+      throw new Error(this.lastError);
     } finally {
       if (rs !== null) {
         rs.close();
@@ -566,7 +577,7 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
   // 节点轨迹
   // ---------------------------------------------------------------------------
 
-  async saveNode(node: ConversationNode): Promise<void> {
+  async saveNode(node: ConversationNode, activate: boolean = false): Promise<void> {
     if (node === null || node === undefined) {
       throw new Error('保存消息失败：消息内容为空');
     }
@@ -576,34 +587,39 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
     const store = this.requireStore();
     const now = Date.now();
     const createdAt = node.createdAt > 0 ? node.createdAt : now;
-    const json = nodeToJson(node);
     const searchText = nodeSearchText(node);
     const modelId = node.modelId ?? '';
     const providerId = node.providerId ?? '';
-    const activeChildId: string | null = node.activeChildId === undefined ? null : node.activeChildId;
-    const archived: number = node.archived === true ? 1 : 0;
-    const cachedTokens: number | null = node.cachedTokens === undefined ? null : node.cachedTokens;
-    const promptTokens: number | null = node.promptTokens === undefined ? null : node.promptTokens;
-    const completionTokens: number | null = node.completionTokens === undefined ? null : node.completionTokens;
-    const cacheHitRatio: number | null = node.cacheHitRatio === undefined ? null : node.cacheHitRatio;
-
-    const nodeArgs: relationalStore.ValueType[] = [
-      node.nodeId, node.sessionId, node.parentId, node.role, json, searchText, modelId, providerId,
-      node.tokenEstimate, createdAt, activeChildId, archived, cachedTokens, promptTokens,
-      completionTokens, cacheHitRatio
-    ];
+    const nodeArgs = this.nodeValues(node, searchText, createdAt);
     const tx: relationalStore.Transaction = await store.createTransaction();
     try {
       await tx.execute(SQL_INSERT_SESSION_IF_ABSENT, [
         node.sessionId, '新对话', createdAt, now, modelId, providerId
       ]);
-      try {
-        await tx.execute(SQL_UPSERT_NODE, nodeArgs);
-      } catch (upsertError) {
-        // 极老版本 SQLite 不支持 upsert 语法：退回 INSERT OR REPLACE（仍保证写入成功）
-        hilog.warn(DOMAIN, TAG, 'upsert unsupported, fallback replace: %{public}s',
-          (upsertError as Error).message);
-        await tx.execute(SQL_REPLACE_NODE, nodeArgs);
+      if (activate) {
+        await tx.execute(SQL_INSERT_ARCHIVE_NODE, nodeArgs);
+        const parentId = node.parentId;
+        const values = newValuesBucket();
+        const parent = new relationalStore.RdbPredicates(parentId === null ? 'sessions' : 'nodes')
+          .equalTo('session_id', node.sessionId);
+        if (parentId === null) {
+          values['active_root_id'] = node.nodeId;
+        } else {
+          values['active_child_id'] = node.nodeId;
+          parent.equalTo('node_id', parentId);
+        }
+        if (await tx.update(values, parent) !== 1) {
+          throw new Error('找不到消息所属的分支，请刷新后重试');
+        }
+      } else {
+        try {
+          await tx.execute(SQL_UPSERT_NODE, nodeArgs);
+        } catch (upsertError) {
+          // 兼容不支持 UPSERT 的数据库。
+          hilog.warn(DOMAIN, TAG, 'upsert unsupported, fallback replace: %{public}s',
+            (upsertError as Error).message);
+          await tx.execute(SQL_REPLACE_NODE, nodeArgs);
+        }
       }
       await tx.execute(SQL_REFRESH_SESSION_AGGR, [now, node.sessionId, node.sessionId, node.sessionId]);
       await tx.commit();
@@ -623,11 +639,11 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
     const store = this.requireStore();
     let rs: relationalStore.ResultSet | null = null;
     try {
-      rs = await store.querySql(`SELECT ${COL_NODE_JSON} FROM nodes WHERE node_id = ?`, [nodeId]);
+      rs = await store.querySql(`SELECT ${COL_NODE_WITH_STATE} FROM nodes WHERE node_id = ?`, [nodeId]);
       if (!rs.goToNextRow()) {
         return null;
       }
-      return nodeFromJson(this.readString(rs, COL_NODE_JSON));
+      return this.readNode(rs);
     } catch (e) {
       this.lastError = `读取消息失败：${(e as Error).message}`;
       hilog.error(DOMAIN, TAG, 'loadNode failed: %{public}s', (e as Error).message);
@@ -640,32 +656,33 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
   }
 
   async loadSessionNodes(sessionId: string): Promise<ConversationNode[]> {
-    const store = this.requireStore();
-    const out: ConversationNode[] = [];
-    let rs: relationalStore.ResultSet | null = null;
     try {
-      rs = await store.querySql(
-        `SELECT ${COL_NODE_JSON} FROM nodes WHERE session_id = ? ORDER BY created_at ASC, node_id ASC`,
-        [sessionId]
-      );
-      while (rs.goToNextRow()) {
-        const node = nodeFromJson(this.readString(rs, COL_NODE_JSON));
-        if (node === null) {
-          this.lastError = '有 1 条历史消息已损坏，已跳过显示（原文仍保留在本地数据库）';
-          continue;
-        }
-        out.push(node);
-      }
+      return this.readSessionNodes(await this.requireStore().querySql(SQL_LOAD_SESSION_NODES, [sessionId]), sessionId);
     } catch (e) {
       this.lastError = `读取会话消息失败：${(e as Error).message}`;
       hilog.error(DOMAIN, TAG, 'loadSessionNodes failed: %{public}s', (e as Error).message);
+      throw new Error(this.lastError);
+    }
+  }
+
+  private readSessionNodes(rs: relationalStore.ResultSet, sessionId: string): ConversationNode[] {
+    const out: ConversationNode[] = [];
+    try {
+      const expected = rs.rowCount;
+      while (rs.goToNextRow()) {
+        const node = this.readNode(rs);
+        if (node === null || node.sessionId !== sessionId) {
+          throw new Error('存在无法读取的历史消息');
+        }
+        out.push(node);
+      }
+      if (out.length !== expected) {
+        throw new Error('历史消息未读取完整');
+      }
       return out;
     } finally {
-      if (rs !== null) {
-        rs.close();
-      }
+      rs.close();
     }
-    return out;
   }
 
   async loadChildren(sessionId: string, parentId: string | null): Promise<NodeBrief[]> {
@@ -754,6 +771,34 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
     }
   }
 
+  async setActivePath(sessionId: string, changes: BranchSelection[]): Promise<void> {
+    if (changes.length === 0) {
+      return;
+    }
+    const tx = await this.requireStore().createTransaction();
+    try {
+      for (const change of changes) {
+        const parentId = change.parentId;
+        const values = newValuesBucket();
+        const parent = new relationalStore.RdbPredicates(parentId === null ? 'sessions' : 'nodes')
+          .equalTo('session_id', sessionId);
+        if (parentId === null) {
+          values['active_root_id'] = change.childId;
+        } else {
+          values['active_child_id'] = change.childId;
+          parent.equalTo('node_id', parentId);
+        }
+        if (await tx.update(values, parent) !== 1) {
+          throw new Error('找不到消息所属的分支，请刷新后重试');
+        }
+      }
+      await tx.commit();
+    } catch (e) {
+      await tx.rollback().catch(() => {});
+      throw new Error(`切换历史分支失败：${(e as Error).message}`);
+    }
+  }
+
   async archiveNodes(nodeIds: string[]): Promise<void> {
     if (nodeIds === undefined || nodeIds === null || nodeIds.length === 0) {
       return;
@@ -833,12 +878,65 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
       }
       const value = this.readString(rs, 'active_root_id');
       return value.length > 0 ? value : null;
-    } catch (e) {
-      return null;
     } finally {
       if (rs !== null) {
         rs.close();
       }
+    }
+  }
+
+  async readArchiveSessions(sessionId: string | undefined,
+    visit: (meta: SessionMeta, nodes: ConversationNode[], rootId: string | null) => Promise<void>): Promise<void> {
+    const tx = await this.requireStore().createTransaction();
+    try {
+      let cursor = '';
+      while (true) {
+        const match = sessionId === undefined ? 'session_id > ?' : 'session_id = ?';
+        const rs = await tx.querySql(`SELECT ${COL_SESSION}, active_root_id FROM sessions
+          WHERE ${match} ORDER BY session_id ASC LIMIT ?`, [sessionId ?? cursor, ARCHIVE_PAGE_SIZE]);
+        const page: SessionMeta[] = [];
+        const roots: string[] = [];
+        try {
+          const expected = rs.rowCount;
+          while (rs.goToNextRow()) {
+            page.push(this.sessionFromRow(rs));
+            roots.push(this.readString(rs, 'active_root_id'));
+          }
+          if (page.length !== expected) {
+            throw new Error('会话清单未读取完整');
+          }
+        } finally {
+          rs.close();
+        }
+        if (page.length === 0 && sessionId !== undefined) {
+          throw new Error('找不到要导出的会话');
+        }
+        for (let i = 0; i < page.length; i++) {
+          const meta = page[i];
+          try {
+            const nodes = this.readSessionNodes(await tx.querySql(SQL_LOAD_SESSION_NODES, [meta.sessionId]),
+              meta.sessionId);
+            if (nodes.length !== meta.nodeCount) {
+              throw new Error('会话记录的消息数量与实际读取结果不一致');
+            }
+            await visit(meta, nodes, roots[i] || null);
+          } catch (e) {
+            throw new Error(`会话「${meta.title}」未能完整备份：${(e as Error).message}`);
+          }
+          cursor = meta.sessionId;
+        }
+        if (page.length < ARCHIVE_PAGE_SIZE || sessionId !== undefined) {
+          break;
+        }
+      }
+      await tx.commit();
+    } catch (e) {
+      try {
+        await tx.rollback();
+      } catch (rollbackError) {
+        hilog.warn(DOMAIN, TAG, 'archive read rollback failed: %{public}s', (rollbackError as Error).message);
+      }
+      throw new Error((e as Error).message);
     }
   }
 
@@ -847,24 +945,53 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
     await this.setActiveChild(sessionId, null, childId);
   }
 
-  /** 导入时按原 sessionId 写入会话（已存在则覆盖元信息，不覆盖节点）。 */
-  async upsertSession(meta: SessionMeta): Promise<void> {
+  private readNode(rs: relationalStore.ResultSet): ConversationNode | null {
+    const node = nodeFromJson(this.readString(rs, COL_NODE_JSON));
+    if (node !== null) {
+      const activeChild = this.readString(rs, 'active_child_id');
+      node.activeChildId = activeChild.length > 0 ? activeChild : undefined;
+      node.archived = this.readNumber(rs, 'archived', 0) === 1;
+    }
+    return node;
+  }
+
+  private nodeValues(node: ConversationNode, searchText: string, createdAt: number): relationalStore.ValueType[] {
+    return [
+      node.nodeId, node.sessionId, node.parentId, node.role, nodeToJson(node), searchText,
+      node.modelId ?? '', node.providerId ?? '', node.tokenEstimate, createdAt,
+      node.activeChildId ?? null, node.archived === true ? 1 : 0, node.cachedTokens ?? null,
+      node.promptTokens ?? null, node.completionTokens ?? null, node.cacheHitRatio ?? null
+    ];
+  }
+
+  async insertArchiveSession(meta: SessionMeta, nodes: ConversationNode[], rootId: string | null): Promise<void> {
     const store = this.requireStore();
-    const bucket = newValuesBucket();
-    bucket['session_id'] = meta.sessionId;
-    bucket['title'] = meta.title;
-    bucket['created_at'] = meta.createdAt;
-    bucket['updated_at'] = meta.updatedAt;
-    bucket['model_id'] = meta.modelId ?? '';
-    bucket['provider_id'] = meta.providerId ?? '';
-    bucket['pinned'] = meta.pinned === true ? 1 : 0;
-    bucket['node_count'] = meta.nodeCount ?? 0;
-    bucket['total_tokens'] = meta.totalTokens ?? 0;
+    const tx = await store.createTransaction();
     try {
-      await store.insert('sessions', bucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
+      await tx.execute(`INSERT INTO sessions (session_id, title, created_at, updated_at, model_id,
+        provider_id, pinned, node_count, total_tokens, active_root_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [meta.sessionId, meta.title, meta.createdAt, meta.updatedAt, meta.modelId ?? '', meta.providerId ?? '',
+          meta.pinned === true ? 1 : 0, nodes.length, meta.totalTokens ?? 0, rootId]);
+      for (const node of nodes) {
+        if (node.sessionId !== meta.sessionId) {
+          throw new Error('消息归属与导入会话不一致');
+        }
+        await tx.execute(SQL_INSERT_ARCHIVE_NODE, this.nodeValues(node, nodeSearchText(node), node.createdAt));
+      }
+      await tx.commit();
     } catch (e) {
-      this.lastError = `写入会话失败：${(e as Error).message}`;
-      throw new Error(this.lastError);
+      try {
+        await tx.rollback();
+      } catch (rollbackError) {
+        hilog.error(DOMAIN, TAG, 'archive rollback failed: %{public}s', (rollbackError as Error).message);
+      }
+      throw new Error(`写入备份会话失败：${(e as Error).message}`);
+    }
+    try {
+      await this.reindexSession(meta.sessionId);
+    } catch (e) {
+      this.ftsEnabled = false;
+      hilog.warn(DOMAIN, TAG, 'archive reindex failed: %{public}s', (e as Error).message);
     }
   }
 
@@ -896,11 +1023,13 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
   ): Promise<void> {
     const store = this.requireStore();
     const args: relationalStore.ValueType[] = [ftsQuery];
-    let sql = `SELECT node_id, session_id, created_at,
+    let sql = `SELECT nodes_fts.node_id AS node_id, nodes_fts.session_id AS session_id, nodes.created_at AS created_at,
+      sessions.title AS session_title,
       snippet(nodes_fts, 2, '[', ']', '…', 12) AS snip, bm25(nodes_fts) AS rank_score
-      FROM nodes_fts WHERE nodes_fts MATCH ?`;
+      FROM nodes_fts JOIN nodes ON nodes.node_id = nodes_fts.node_id
+      JOIN sessions ON sessions.session_id = nodes.session_id WHERE nodes_fts MATCH ?`;
     if (sessionId !== undefined && sessionId !== null && sessionId.length > 0) {
-      sql += ' AND session_id = ?';
+      sql += ' AND nodes_fts.session_id = ?';
       args.push(sessionId);
     }
     sql += ' ORDER BY rank_score ASC LIMIT ?';
@@ -918,6 +1047,7 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
         const hit: SearchHit = {
           nodeId: nodeId,
           sessionId: this.readString(rs, 'session_id'),
+          sessionTitle: this.readString(rs, 'session_title'),
           snippet: this.readString(rs, 'snip'),
           score: rankScore === null ? 0 : -rankScore,
           createdAt: this.readNumber(rs, 'created_at', 0)
@@ -942,7 +1072,8 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
   ): Promise<void> {
     const store = this.requireStore();
     const args: relationalStore.ValueType[] = [likePattern(keyword)];
-    let sql = `SELECT node_id, session_id, created_at, content_text FROM nodes
+    let sql = `SELECT node_id, session_id, created_at, content_text,
+      (SELECT title FROM sessions WHERE sessions.session_id = nodes.session_id) AS session_title FROM nodes
       WHERE content_text LIKE ? ESCAPE '\\'`;
     if (sessionId !== undefined && sessionId !== null && sessionId.length > 0) {
       sql += ' AND session_id = ?';
@@ -962,6 +1093,7 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
         const hit: SearchHit = {
           nodeId: nodeId,
           sessionId: this.readString(rs, 'session_id'),
+          sessionTitle: this.readString(rs, 'session_title'),
           snippet: makeSnippet(this.readString(rs, 'content_text'), keyword, 24),
           score: 1,
           createdAt: this.readNumber(rs, 'created_at', 0)
@@ -971,6 +1103,7 @@ export class RdbRepository implements RdbRepositoryApi, ModelRegistryApi, RootBr
     } catch (e) {
       this.lastError = `检索历史消息失败：${(e as Error).message}`;
       hilog.error(DOMAIN, TAG, 'like search failed: %{public}s', (e as Error).message);
+      throw new Error(this.lastError);
     } finally {
       if (rs !== null) {
         rs.close();

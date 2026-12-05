@@ -14,7 +14,6 @@ import {
   createModelLayer
 } from '@app/core_model';
 import {
-  ModelCatalogApi,
   ModelProfile,
   ProtocolLayer,
   ThinkingLevel,
@@ -28,6 +27,11 @@ import { PersonaStore } from './PersonaStore';
 import { HapticUtil } from './HapticUtil';
 import { EffortLevels } from './EffortLevels';
 
+interface ActiveModelSelection {
+  providerId: string;
+  modelId: string;
+}
+
 const DOMAIN: number = 0x1A2B;
 const TAG: string = 'ChatAnyWhere';
 
@@ -37,6 +41,7 @@ export class AppServices {
 
   private abilityContext: common.UIAbilityContext | null = null;
   private initPromise: Promise<void> | null = null;
+  private modelSelectionQueue: Promise<void> = Promise.resolve();
 
   /** 数据层（会话 / 轨迹 / 检索 / 技能存储 / 设置 / 密钥 / 导入导出）。 */
   model: ModelLayer | null = null;
@@ -246,35 +251,65 @@ export class AppServices {
    * 从设置中解析当前模型；模型全部来自真实探测（v3.2 无占位模型）。
    * 无可用模型时抛出带中文引导的 Error，由调用方降级显示。
    */
-  async resolveActiveProfile(): Promise<ModelProfile> {
-    const catalog: ModelCatalogApi = this.requireProtocol().catalog;
+  resolveActiveProfile(): Promise<ModelProfile> {
+    const pending = this.modelSelectionQueue.then(() => this.readActiveProfile());
+    this.modelSelectionQueue = pending.then(() => {}, () => {});
+    return pending;
+  }
+
+  private async readActiveProfile(): Promise<ModelProfile> {
+    const catalog = this.requireProtocol().catalog;
     const repo = this.requireModel().repo;
+    const stored = await repo.getString(SettingsKeys.ACTIVE_PROFILE, '');
+    if (stored.length > 0) {
+      const selection = JSON.parse(stored) as ActiveModelSelection;
+      return this.resolveModelSelection(selection.providerId, selection.modelId);
+    }
     const modelId = await repo.getString(SettingsKeys.ACTIVE_MODEL, '');
     if (modelId.length > 0) {
-      const found = catalog.findByModelId(modelId);
-      if (found !== null) {
-        return found;
-      }
+      const providerId = await repo.getString(SettingsKeys.ACTIVE_PROVIDER, '');
+      const profile = this.resolveModelSelection(providerId, modelId);
+      await this.saveActiveProfile(profile.providerId, profile.modelId);
+      return profile;
     }
-    const fallback: ModelProfile | null = catalog.defaultProfile();
+    const fallback = catalog.defaultProfile();
     if (fallback !== null) {
+      await this.saveActiveProfile(fallback.providerId, fallback.modelId);
       return fallback;
     }
     throw new Error('还没有可用的真实模型，请到「设置 → 模型与密钥」填写密钥并拉取模型');
   }
 
-  /** 切换当前模型（落盘）。 */
-  async setActiveProfile(providerId: string, modelId: string): Promise<void> {
-    const repo = this.requireModel().repo;
-    await repo.putString(SettingsKeys.ACTIVE_PROVIDER, providerId);
-    await repo.putString(SettingsKeys.ACTIVE_MODEL, modelId);
+  /** 同名旧记录仅在目录中唯一匹配时才可使用。 */
+  resolveModelSelection(providerId: string, modelId: string): ModelProfile {
+    const catalog = this.requireProtocol().catalog;
+    if (providerId.length > 0) {
+      const profile = catalog.get(providerId, modelId);
+      if (profile !== null) {
+        return profile;
+      }
+    } else {
+      const matches = catalog.listProfiles().filter((profile: ModelProfile): boolean => profile.modelId === modelId);
+      if (matches.length === 1) {
+        return matches[0];
+      }
+    }
+    throw new Error('原模型已不可用或有同名模型，请重新选择服务商与模型');
   }
 
-  /** 清空当前模型（v3.3：取消最后一个已启用模型时用）。 */
-  async clearActiveProfile(): Promise<void> {
-    const repo = this.requireModel().repo;
-    await repo.putString(SettingsKeys.ACTIVE_PROVIDER, '');
-    await repo.putString(SettingsKeys.ACTIVE_MODEL, '');
+  /** 切换当前模型时同时保存两个 ID。 */
+  setActiveProfile(providerId: string, modelId: string): Promise<void> {
+    const pending = this.modelSelectionQueue.then(async (): Promise<void> => {
+      const profile = this.resolveModelSelection(providerId, modelId);
+      await this.saveActiveProfile(profile.providerId, profile.modelId);
+    });
+    this.modelSelectionQueue = pending.catch(() => {});
+    return pending;
+  }
+
+  private async saveActiveProfile(providerId: string, modelId: string): Promise<void> {
+    const selection: ActiveModelSelection = { providerId: providerId, modelId: modelId };
+    await this.requireModel().repo.putString(SettingsKeys.ACTIVE_PROFILE, JSON.stringify(selection));
   }
 
   /** 当前思考档位（6 档；兼容迁移旧的 quick/deep 存储值）。 */

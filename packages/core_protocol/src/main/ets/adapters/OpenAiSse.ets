@@ -211,6 +211,12 @@ export function parseOpenAiSse(state: OpenAiSseState, eventName: string, dataJso
           retriable: true
         };
         out.push(mkEvent('error', payload));
+      } else if (finishReason === 'content_filter') {
+        const payload: StreamPayload = { message: '部分回答被服务商过滤', errorCode: 'content_filter' };
+        out.push(mkEvent('error', payload));
+      } else if (finishReason === 'stop' || finishReason === 'tool_calls' || finishReason === 'function_call') {
+        const payload: StreamPayload = {};
+        out.push(mkEvent('completed', payload));
       }
     }
   }

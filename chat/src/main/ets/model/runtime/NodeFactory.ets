@@ -49,7 +49,8 @@ export function buildUserNode(sessionId: string, text: string, parentId: string 
 /** 单个附件 → CanonicalItem（无法识别的 kind 按普通文件处理，绝不丢附件）。 */
 function buildAttachmentItem(ref: AttachmentRef, now: number): CanonicalItem {
   if (ref.kind === 'image') {
-    const image: CanonicalItem = { id: newItemId(), kind: 'image', fileId: ref.uri, createdAt: now };
+    const image: CanonicalItem = { id: newItemId(), kind: 'image', fileId: ref.uri,
+      fallbackSummary: ref.name, createdAt: now };
     if (ref.mimeType !== undefined && ref.mimeType.length > 0) {
       image.mimeType = ref.mimeType;
     }
@@ -66,7 +67,9 @@ function buildAttachmentItem(ref: AttachmentRef, now: number): CanonicalItem {
     };
     return link;
   }
-  const file: CanonicalItem = { id: newItemId(), kind: 'file_ref', fileId: ref.uri, createdAt: now };
+  const file: CanonicalItem = {
+    id: newItemId(), kind: 'file_ref', fileId: ref.uri, fallbackSummary: ref.name, createdAt: now
+  };
   if (ref.mimeType !== undefined && ref.mimeType.length > 0) {
     file.mimeType = ref.mimeType;
   }

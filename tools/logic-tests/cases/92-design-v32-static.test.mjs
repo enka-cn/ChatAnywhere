@@ -206,7 +206,7 @@ test('角色「跟随当前模型」语义：空 modelId 表示跟随当前模�
   const personaView = read(path.join(CHAT_ETS, 'components', 'SettingsPersonaView.ets'));
   const controller = read(path.join(CHAT_ETS, 'model', 'runtime', 'SettingsController.ets'));
   assert.ok(personaView.includes('跟随当前模型'), 'SettingsPersonaView 缺少「跟随当前模型」选项');
-  assert.ok(controller.includes('跟随当前模型'), 'SettingsController 未处理「空 modelId=跟随当前模型」语义');
+  assert.match(controller, /role\.modelId\.length > 0[\s\S]+resolveModelSelection\(role\.providerId, role\.modelId\)[\s\S]+resolveActiveProfile\(/);
   console.log('  证据：空 modelId=跟随当前模型，设置页与运行时一致');
 });
 

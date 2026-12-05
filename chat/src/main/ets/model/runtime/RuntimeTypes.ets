@@ -50,6 +50,7 @@ export interface RuntimeHost {
   refreshNodes(notifyNow: boolean): Promise<void>;
   /** 真正发给模型的上下文（只含未归档节点）。 */
   requestPathTo(leafId: string | null): Promise<ConversationNode[]>;
+  pathTo(leafId: string | null): Promise<ConversationNode[]>;
   /** 标题回写（服务端标题 / 本地首句兜底）。 */
   applyTitle(profile: ModelProfile, result: RoundResult, node: ConversationNode,
     path: ConversationNode[]): Promise<void>;
@@ -57,8 +58,6 @@ export interface RuntimeHost {
   touchSession(): Promise<void>;
   /** 只清空本轮时间轴与来源（不改变 stopRequested）。 */
   resetTurnTrace(): void;
-  /** 停止本轮生成（会话切换时用）。 */
-  stopGeneration(): void;
   /** 新会话继承默认角色的模型与思考档位（无角色存储时降级为空操作）。 */
   applyPersonaDefaults(): Promise<void>;
 
@@ -88,9 +87,16 @@ export function emptySnapshot(): RuntimeSnapshot {
     sessionId: '',
     title: '',
     streaming: false,
+    generating: false,
     streamingText: '',
     streamingReasoning: '',
     errorMessage: '',
+    errorId: 0,
+    errorRetriable: false,
+    historyError: '',
+    attachmentNodeId: '',
+    attachmentItemId: '',
+    errorCode: '',
     noticeMessage: '',
     contextTokens: 0,
     contextWindow: 1000000,
@@ -117,4 +123,16 @@ export function emptySnapshot(): RuntimeSnapshot {
     lastCompactionSummary: ''
   };
   return snapshot;
+}
+
+
+/** 错误动作和关闭状态只针对这一次错误。 */
+export function setRuntimeError(snapshot: RuntimeSnapshot, message: string, code: string = '',
+  retriable: boolean = false, attachmentNodeId: string = '', attachmentItemId: string = ''): void {
+  snapshot.errorId += 1;
+  snapshot.errorMessage = message;
+  snapshot.errorCode = code;
+  snapshot.errorRetriable = retriable;
+  snapshot.attachmentNodeId = attachmentNodeId;
+  snapshot.attachmentItemId = attachmentItemId;
 }

@@ -14,6 +14,7 @@ export struct IconBtn {
   @Prop bgColor: ResourceColor = Color.Transparent;
   @Prop radius: number = Layout.radiusM;
   @Prop btnDisabled: boolean = false;
+  @Prop actionName: string = '';
   onTap: () => void = () => {
   };
 
@@ -45,6 +46,8 @@ export struct IconBtn {
       normal: this.normalStyles
     })
     .enabled(!this.btnDisabled)
+    .accessibilityText(this.actionName)
+    .accessibilityRole(AccessibilityRoleType.BUTTON)
     .onClick(() => {
       if (!this.btnDisabled) {
         this.onTap();

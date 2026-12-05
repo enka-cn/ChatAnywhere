@@ -14,6 +14,7 @@ import { connection, socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { SkillSummary, UpgradeResult } from '@app/core_plugin';
 import { AppServices } from '../app/AppServices';
 
@@ -21,6 +22,8 @@ const DOMAIN: number = 0x1A2B;
 const TAG: string = 'ChatAnyWhere/LanEditor';
 const DEFAULT_PORT: number = 8123;
 const MAX_REQUEST_CHARS: number = 262144;
+const AUTHORIZATION_MS: number = 10 * 60 * 1000;
+export const LAN_EDITOR_STATUS: string = 'lanEditorStatus';
 
 /** 启动成功后返回给 UI 的连接信息。 */
 export interface LanServerInfo {
@@ -31,6 +34,7 @@ export interface LanServerInfo {
   url: string;
   /** 给用户看的一句说明（同 Wi-Fi、取不到 IP 时如何排查等）。 */
   note: string;
+  pairingCode: string;
 }
 
 /** 极简 HTTP 请求头解析结果。 */
@@ -38,11 +42,22 @@ class HttpHeadInfo {
   method: string = '';
   path: string = '';
   contentLength: number = 0;
+  pairingCode: string = '';
+  editorToken: string = '';
 }
 
 interface LanApiResult {
   ok: boolean;
   message: string;
+}
+
+interface PairingResult {
+  token: string;
+}
+
+function randomHex(length: number): string {
+  const bytes = cryptoFramework.createRandom().generateRandomSync(length).data;
+  return Array.from(bytes, (byte: number): string => byte.toString(16).padStart(2, '0')).join('');
 }
 
 /**
@@ -55,6 +70,9 @@ export class LanEditorServer {
   private running: boolean = false;
   private port: number = DEFAULT_PORT;
   private info: LanServerInfo | null = null;
+  private expiresAt: number = 0;
+  private expiryTimer: number = -1;
+  private editorToken: string = '';
   private conns: Map<number, socket.TCPSocketConnection> = new Map<number, socket.TCPSocketConnection>();
 
   static get(): LanEditorServer {
@@ -88,6 +106,7 @@ export class LanEditorServer {
     }
 
     const server: socket.TCPSocketServer = socket.constructTCPSocketServerInstance();
+    const pairingCode = randomHex(8);
     this.server = server;
     server.on('error', (err: BusinessError) => {
       hilog.error(DOMAIN, TAG, 'server error %{public}s: %{public}s', `${err.code}`, err.message);
@@ -101,9 +120,9 @@ export class LanEditorServer {
       await server.listen(address);
     } catch (e) {
       const err = e as BusinessError;
-      this.server = null;
-      this.running = false;
-      this.info = null;
+      if (this.server === server) {
+        await this.stop();
+      }
       hilog.error(DOMAIN, TAG, 'listen failed %{public}s: %{public}s', `${err.code}`, err.message);
       if (err.code === 2303198) {
         throw new Error(`${wantPort} 端口已经被别的程序占用，先在电脑上关掉占用的程序，或者重启手机后再试`);
@@ -114,23 +133,43 @@ export class LanEditorServer {
       throw new Error(`电脑端编辑没能启动：${err.message}`);
     }
 
+    const ip: string = await this.resolveLocalIp();
+    if (this.server !== server) {
+      await server.close().catch(() => {});
+      throw new Error('电脑端编辑已关闭');
+    }
     this.running = true;
     this.port = wantPort;
-    const ip: string = await this.resolveLocalIp();
     const url: string = `http://${ip}:${wantPort}`;
     const note: string = ip === '127.0.0.1'
       ? '没读到手机在 Wi-Fi 里的地址：请先连上 Wi-Fi 再打开这个开关，然后在电脑浏览器打开下面的地址。'
       : '请确保电脑和手机连的是同一个 Wi-Fi，然后在电脑浏览器打开下面的地址。';
-    const info: LanServerInfo = { ip: ip, port: wantPort, url: url, note: note };
+    const info: LanServerInfo = { ip: ip, port: wantPort, url: url, note: note, pairingCode: pairingCode };
     this.info = info;
+    this.expiresAt = Date.now() + AUTHORIZATION_MS;
+    this.expiryTimer = setTimeout(() => {
+      this.stop().catch(() => {});
+    }, AUTHORIZATION_MS);
+    AppStorage.setOrCreate<string>(LAN_EDITOR_STATUS, '已开启');
     hilog.info(DOMAIN, TAG, 'lan editor started at %{public}s', url);
     return info;
   }
 
   /** 关闭服务并释放端口（幂等，页面退出必须调用）。 */
   async stop(): Promise<void> {
+    const server = this.server;
+    this.server = null;
     this.running = false;
     this.info = null;
+    this.expiresAt = 0;
+    this.editorToken = '';
+    if (this.expiryTimer >= 0) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = -1;
+    }
+    if (server !== null) {
+      AppStorage.setOrCreate<string>(LAN_EDITOR_STATUS, '编辑授权已结束');
+    }
     // 先断开还挂着的浏览器连接，再关监听，避免端口残留
     const list: socket.TCPSocketConnection[] = [];
     this.conns.forEach((conn: socket.TCPSocketConnection) => {
@@ -144,8 +183,6 @@ export class LanEditorServer {
         hilog.warn(DOMAIN, TAG, 'close connection failed');
       }
     }
-    const server: socket.TCPSocketServer | null = this.server;
-    this.server = null;
     if (server !== null) {
       try {
         await server.close();
@@ -224,6 +261,10 @@ export class LanEditorServer {
         const raw: string = line.substring(15).trim();
         const value: number = Number.parseInt(raw, 10);
         result.contentLength = Number.isNaN(value) ? 0 : value;
+      } else if (lower.startsWith('x-pairing-code:')) {
+        result.pairingCode = line.substring(15).trim();
+      } else if (lower.startsWith('x-editor-token:')) {
+        result.editorToken = line.substring(15).trim();
       }
     }
     return result;
@@ -233,6 +274,27 @@ export class LanEditorServer {
     try {
       if (head.method === 'GET' && (head.path === '/' || head.path === '/index.html')) {
         await this.respondHtml(conn, 200, this.renderEditPage());
+        return;
+      }
+      const info = this.info;
+      const active = info !== null && Date.now() < this.expiresAt;
+      if (head.path === '/api/pair' && head.method === 'POST') {
+        if (active && info !== null && info.pairingCode.length > 0 && head.pairingCode === info.pairingCode) {
+          this.editorToken = randomHex(24);
+          info.pairingCode = '';
+          AppStorage.setOrCreate<string>(LAN_EDITOR_STATUS, '电脑已配对');
+          const paired: PairingResult = { token: this.editorToken };
+          await this.respond(conn, 200, 'OK', 'application/json; charset=utf-8', JSON.stringify(paired));
+        } else {
+          await this.respond(conn, 403, 'Forbidden', 'application/json; charset=utf-8',
+            this.apiJson(false, '配对码无效、已被使用或编辑授权已结束'));
+        }
+        return;
+      }
+      if ((head.path === '/api/skills' || head.path === '/api/skill') &&
+        (!active || this.editorToken.length === 0 || head.editorToken !== this.editorToken)) {
+        await this.respond(conn, 403, 'Forbidden', 'application/json; charset=utf-8',
+          this.apiJson(false, '配对码无效或编辑授权已结束'));
         return;
       }
       if (head.method === 'GET' && head.path === '/api/skills') {
@@ -389,10 +451,29 @@ button{background:#3b6cff;color:#fff;border:0;border-radius:8px;padding:8px 14px
 <body>
 <h1>任意聊 · 电脑端技能编辑</h1>
 <p class="tip">下面每个技能都可以直接在电脑上改。改完点「保存到手机」，手机会立刻校验并生效；如果格式不对，这里会显示中文原因。改坏了也没关系，手机上还能一键回滚到上一版。</p>
-<div id="msg">正在读取手机上的技能…</div>
+<form id="pair"><label for="code">手机显示的配对码</label>
+<input id="code" type="password" autocomplete="off" required maxlength="16">
+<button type="submit">连接手机</button></form>
+<div id="msg" role="status">请输入配对码</div>
 <div id="list"></div>
 <script>
 var skills = [];
+var editorToken = '';
+document.getElementById('pair').addEventListener('submit', function (event) {
+  event.preventDefault();
+  var input = document.getElementById('code');
+  var code = input.value.trim().toLowerCase();
+  input.value = '';
+  fetch('/api/pair', { method: 'POST', headers: { 'X-Pairing-Code': code } })
+    .then(function (response) { return response.json(); })
+    .then(function (result) {
+      if (!result.token) { throw new Error(result.message); }
+      editorToken = result.token;
+      document.getElementById('pair').hidden = true;
+      load();
+    })
+    .catch(function (error) { document.getElementById('msg').textContent = error.message; });
+});
 function render() {
   var box = document.getElementById('list');
   box.innerHTML = '';
@@ -422,7 +503,8 @@ function render() {
       return function () {
         var msg = document.getElementById('msg');
         msg.textContent = '正在保存「' + name + '」…';
-        fetch('/api/skill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: area.value })
+        fetch('/api/skill', { method: 'POST', headers: { 'Content-Type': 'application/json',
+          'X-Editor-Token': editorToken }, body: area.value })
           .then(function (r) { return r.text(); })
           .then(function (t) {
             try { var data = JSON.parse(t); msg.textContent = (data.ok ? '已保存：' : '没保存成功：') + data.message; }
@@ -437,7 +519,7 @@ function render() {
   }
 }
 function load() {
-  fetch('/api/skills')
+  fetch('/api/skills', { headers: { 'X-Editor-Token': editorToken } })
     .then(function (r) { return r.text(); })
     .then(function (t) {
       var msg = document.getElementById('msg');
@@ -458,7 +540,6 @@ function load() {
     })
     .catch(function (e) { document.getElementById('msg').textContent = '连不上手机：' + e; });
 }
-load();
 </script>
 </body>
 </html>`;

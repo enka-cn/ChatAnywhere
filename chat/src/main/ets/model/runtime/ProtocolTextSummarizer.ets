@@ -46,10 +46,17 @@ function buildTranscript(nodes: ConversationNode[], limit: number): string {
 export class ProtocolTextSummarizer implements TextSummarizer {
   private host: RuntimeHost;
   private profile: ModelProfile;
+  private previousSummary: string;
+  private cancelRequest: (() => void) | null = null;
 
-  constructor(host: RuntimeHost, profile: ModelProfile) {
+  constructor(host: RuntimeHost, profile: ModelProfile, previousSummary: string) {
     this.host = host;
     this.profile = profile;
+    this.previousSummary = previousSummary;
+  }
+
+  cancel(): void {
+    this.cancelRequest?.();
   }
 
   summarize(nodes: ConversationNode[]): Promise<string> {
@@ -58,10 +65,11 @@ export class ProtocolTextSummarizer implements TextSummarizer {
       return Promise.resolve('');
     }
     return new Promise<string>((resolve, reject) => {
+      const prior = this.previousSummary.length > 0 ? `已有记忆：\n${this.previousSummary}\n\n新增对话：\n` : '';
       const instruction: CanonicalItem = {
         id: newItemId(),
         kind: 'text',
-        text: `请把下面这段对话压缩成不超过 300 字的中文「对话记忆摘要」，必须保留：关键事实、人名与数字、已达成的结论、还没做完的事。只输出摘要正文，不要客套话。\n\n${transcript}`,
+        text: `请合并已有记忆和新增对话，写成不超过 300 字的中文摘要。保留两部分中的关键事实、人名与数字、结论和待办。只输出摘要正文。\n\n${prior}${transcript}`,
         createdAt: Date.now()
       };
       const promptNode: ConversationNode = {
@@ -88,6 +96,7 @@ export class ProtocolTextSummarizer implements TextSummarizer {
           return;
         }
         settled = true;
+        this.cancelRequest = null;
         if (timer >= 0) {
           clearTimeout(timer);
           timer = -1;
@@ -109,6 +118,7 @@ export class ProtocolTextSummarizer implements TextSummarizer {
       timer = setTimeout(() => {
         finish(false, '整理对话记忆超时');
       }, SUMMARY_TIMEOUT_MS);
+      this.cancelRequest = () => finish(false, '已停止整理对话记忆');
       const callbacks: StreamCallbacks = {
         onEvent: (event: StreamEvent) => {
           if (event.type === 'text_delta') {
@@ -127,7 +137,12 @@ export class ProtocolTextSummarizer implements TextSummarizer {
         }
       };
       try {
-        handle = this.host.appServices().requireProtocol().send(this.profile, [promptNode], options, callbacks);
+        const request = this.host.appServices().requireProtocol().send(this.profile, [promptNode], options, callbacks);
+        if (settled) {
+          request.cancel();
+        } else {
+          handle = request;
+        }
       } catch (e) {
         finish(false, (e as Error).message);
       }

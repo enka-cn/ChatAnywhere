@@ -7,7 +7,80 @@
  * - 会话根的选择单独存（根没有父节点可挂 activeChildId），由 rootActiveId 传入；
  * - 没记录激活子节点时默认选「最新创建且未归档」的子节点，保证续聊落在最后一条上。
  */
-import { ConversationNode } from '../interfaces/ModelTypes';
+import { CanonicalItem, ConversationNode } from '../interfaces/ModelTypes';
+
+export function memoryCheckpoint(node: ConversationNode): CanonicalItem | undefined {
+  return node.items.find((item: CanonicalItem) => item.kind === 'checkpoint_summary');
+}
+
+/** 只有包含整个整理区间且仍有后续消息的路径，才可以使用该摘要。 */
+export function selectBranchCheckpoint(path: ConversationNode[], nodes: ConversationNode[]): CanonicalItem | undefined {
+  let latest: ConversationNode | undefined;
+  let selected: CanonicalItem | undefined;
+  for (const node of nodes) {
+    const checkpoint = memoryCheckpoint(node);
+    if (checkpoint === undefined) {
+      continue;
+    }
+    const covered = checkpoint.coveredNodeIds;
+    const bestLength = selected?.coveredNodeIds?.length ?? 0;
+    if (Array.isArray(covered) && (covered.length < bestLength ||
+      (covered.length === bestLength && latest !== undefined && latest.createdAt > node.createdAt))) {
+      continue;
+    }
+    if (Array.isArray(covered) && covered.length > 0 && covered.length < path.length &&
+      covered.every((id: string, i: number): boolean => id === path[i].nodeId)) {
+      latest = node;
+      selected = checkpoint;
+    }
+  }
+  if (selected !== undefined || path.length === 0 || path[0].archived !== true) {
+    return selected;
+  }
+  // 旧版摘要没有覆盖范围。只有能唯一确认归档前缀时才沿用。
+  const parentIds = new Set<string>();
+  for (const node of nodes) {
+    if (memoryCheckpoint(node) === undefined && node.archived === true) {
+      const parent = node.parentId ?? '';
+      if (parentIds.has(parent)) {
+        return undefined;
+      }
+      parentIds.add(parent);
+    }
+  }
+  const prefix: string[] = [];
+  for (const node of path) {
+    if (node.archived !== true) {
+      break;
+    }
+    prefix.push(node.nodeId);
+  }
+  if (prefix.length !== parentIds.size || prefix.length >= path.length) {
+    return undefined;
+  }
+  const legacy = nodes.filter((node: ConversationNode): boolean => {
+    const item = memoryCheckpoint(node);
+    return item !== undefined && item.coveredNodeIds === undefined;
+  });
+  const summaries: string[] = [];
+  let last: CanonicalItem | undefined;
+  for (const node of sortByCreated(legacy)) {
+    const item = memoryCheckpoint(node);
+    if (item === undefined || (node.parentId !== null && prefix.indexOf(node.parentId) < 0)) {
+      continue;
+    }
+    if (node.parentId === null) {
+      summaries.length = 0;
+    }
+    summaries.push(item.text ?? '');
+    last = item;
+  }
+  if (last !== undefined) {
+    return { id: last.id, kind: 'checkpoint_summary', text: summaries.join('\n').trim(),
+      createdAt: last.createdAt, coveredNodeIds: prefix };
+  }
+  return undefined;
+}
 
 /** 默认子节点选择：优先未归档，其次最新创建；平局取 nodeId 较大者。 */
 export function pickDefaultChild(candidates: ConversationNode[]): ConversationNode | null {
@@ -86,12 +159,16 @@ export function resolveActiveLeafId(nodes: ConversationNode[], rootActiveId: str
   if (nodes === undefined || nodes === null || nodes.length === 0) {
     return null;
   }
-  const byId = indexNodes(nodes);
-  const children = groupByParent(nodes);
+  const conversation = nodes.filter((node: ConversationNode): boolean => memoryCheckpoint(node) === undefined);
+  if (conversation.length === 0) {
+    return null;
+  }
+  const byId = indexNodes(conversation);
+  const children = groupByParent(conversation);
   const roots = children.get('');
   if (roots === undefined || roots.length === 0) {
     // 数据异常（没有根）时退化为：取最早创建的节点作为起点，避免返回 null 丢上下文。
-    const sorted = sortByCreated(nodes);
+    const sorted = sortByCreated(conversation);
     return sorted[0].nodeId;
   }
   let current: ConversationNode | null = null;

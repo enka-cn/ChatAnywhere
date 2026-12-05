@@ -146,7 +146,7 @@ export class CacheAwareCompactor implements CompactorApi {
    * @param summarizer 由调用方注入的摘要器（协议层实现）
    */
   async compactToCheckpoint(sessionId: string, nodes: ConversationNode[],
-    summarizer: TextSummarizer): Promise<CompactionOutcome> {
+    summarizer: TextSummarizer, previousSummary: string = ''): Promise<CompactionOutcome> {
     if (nodes.length === 0) {
       throw new Error('没有可以整理的对话内容');
     }
@@ -167,6 +167,9 @@ export class CacheAwareCompactor implements CompactorApi {
       summaryText = '';
     }
     if (summaryText.trim().length === 0) {
+      if (previousSummary.length > 0) {
+        throw new Error('未能合并之前的对话记忆，已保留原摘要');
+      }
       summaryText = CacheAwareCompactor.buildFallbackSummary(older);
     }
 

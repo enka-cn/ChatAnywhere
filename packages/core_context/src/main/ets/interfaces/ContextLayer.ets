@@ -26,7 +26,8 @@ export interface CompactorApi {
    * 生成不可变的 checkpoint_summary 节点并返回归档清单。
    * 原始历史节点由调用方标记 archived，永远保留在 RDB + FTS5。
    */
-  compactToCheckpoint(sessionId: string, nodes: ConversationNode[], summarizer: TextSummarizer):
+  compactToCheckpoint(sessionId: string, nodes: ConversationNode[], summarizer: TextSummarizer,
+    previousSummary?: string):
     Promise<CompactionOutcome>;
 
   /** 裁剪尾部大载荷（不破坏历史前缀），返回需要标记 payloadPruned 的节点 id。 */

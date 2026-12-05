@@ -5,7 +5,7 @@
 > UI 按 [`docs/design/chatanywhere_v3_pura_x_max.html`](docs/design/chatanywhere_v3_pura_x_max.html) 设计稿落地：**华为 Pura X Max 折叠形态（5.4″ 外屏 / 7.7″ 阔内屏）双栏 Master-Detail**、6 档思考、Cherry Studio 级角色配置、SKILL.md 编辑器。
 >
 > **交付状态**：4 个 HAR + entry HAP 全部落地，`hvigor assembleHap` **BUILD SUCCESSFUL**；
-> 纯逻辑 Node 单测 **40 个文件 / 554 条断言全绿**（含 80 项设计/架构静态门禁）；受环境限制（无签名证书、无模型 API Key）未做真机联调，详见 [§5 已知限制](#5-已知限制透明说明)。
+> Node 逻辑与静态回归 **41 个文件 / 573 条通过**。真机与真实模型联调仍待验证，详见 [§5 已知限制](#5-已知限制透明说明)。
 
 ---
 
@@ -175,7 +175,7 @@ pwsh tools/build.ps1
 | 手段 | 覆盖 |
 | --- | --- |
 | ArkTS 编译器类型检查 | 全部 5 个模块、约 2.5 万行 ArkTS/TS；`BUILD SUCCESSFUL` |
-| Node 纯逻辑单测 | SSE 解析、三厂商事件解析、压缩决策、提示词装配、Skill Schema/Diff、清洗查询与阈值、chat-demo 编解码、Markdown 分块、Token/Json 工具等 23 文件 / 405 断言 |
+| Node 逻辑与静态回归 | SSE 解析、压缩决策、Skill Schema/Diff、chat-demo 编解码、Markdown、会话切换互斥、SQLite 导入回滚及 PDF 请求投影 |
 | 结构检查 | HAP 打包内容确认 `ets/modules.abc` 含全部 HAR 字节码 |
 | 人工代码审查 | 契约一致性、写作用域、降级路径中文错误、无 TODO 残留 |
 
@@ -194,11 +194,11 @@ pwsh tools/build.ps1
 | 端侧实况窗 | 降级为「系统通知 + 应用内进度条」 | 本 SDK 不存在三方可用的 `@ohos.app.ability.LiveView`（见 API_REFERENCE §9） |
 | FTS5 | 优先 FTS5，失败自动降级 LIKE | SDK 未暴露 FTS5 可用性；中文短词（<3 字）走 LIKE |
 | DeepSeek 原厂联网工具 | 与函数工具/标题互斥；带信源过滤时改用轨道 B | 官方错误文案表明互斥、边界未公布；保守互斥避免 400 |
-| chat-demo 导出 | 额外产出 v3 结构，但无法保证 `manifest.json` 为 ZIP 首条目、无图片原件 | HarmonyOS zlib 不支持精细控制 ZIP 条目顺序/二进制附件 |
-| 局域网编辑 | 固定端口 8123、无二维码、导入 ZIP 用路径输入、Git 订阅仅匿名 GET | SDK 无法读回随机分配端口；避免引入额外依赖/权限 |
+| chat-demo 导出 | 原生 ZIP 同时包含 v3 兼容记录 | 兼容记录可迁移对话文本，附件原件和引用映射使用 ChatAnyWhere 原生格式 |
+| 局域网编辑 | 固定端口 8123，使用手机显示的一次性配对码授权电脑。离开设置页、退到后台或满 10 分钟后结束授权 | 局域网 HTTP，请在信任的 Wi-Fi 上使用 |
 | 摘要请求标题 | 整理记忆的摘要请求可能多等 ≤5s | 协议层按「历史 user 消息 ≤1 条」推断是否请求 `response.title`；不计费、不影响正确性 |
 | UI 视觉与交互（v3） | 已按 Pura X Max 设计稿落地（双栏/折叠、6 档思考、角色配置、SKILL.md 编辑器、附件、信源栏、记忆条），**无真机渲染验证** | 无设备；静态断言与编译期检查代替（见 TEST_REPORT §13）；折叠手势/键盘避让/深色观感/相册与文档 Picker 需真机冒烟 |
-| 附件能力 | 相册图片/PDF 文档/网页链接可附加并随用户消息落盘（`image`/`file_ref` items）；拍照入口暂不提供 | 拍照需相机权限与额外 Kit 授权；模型侧读图/读文件能力由各厂商适配器降级（部分仅 DeepSeek 支持 `file_id` 引用） |
+| 附件能力 | Anthropic Messages 支持发送 PDF，每份最多 4 MB，每个请求最多携带最近 3 份。选择其它文档或模型时，发送前会提示文档可读性 | 原生 ZIP v2 携带沙箱中的图片和 PDF。导入旧备份时，缺失原件会在历史中标出，纯文字追问仍可继续 |
 | 思考档位厂商差异 | OpenAI 兼容 `xhigh → high`（无 max 档）；DeepSeek `med` 发 `medium`（服务端归一化 high） | 各厂商参数集不同；只会降低思考强度，不会 400（详见 DEV_GUIDE §10.4） |
 | 线性马达触感（v3.3） | 思考档位跨档尝试轻振动（VIBRATE）；无马达/权限拒绝/异常时静默跳过 | 设备能力差异；纯质感增强，不影响功能 |
 | 图片发送（v3.9） | 相册 URI → 沙箱压缩 → Data URL → 厂商图片字段；无真机未验证相册授权/ImageKit 压缩/大图请求体/真实视觉模型识别 | 需真机 + 视觉模型 Key；无 Key 时走文字占位不崩 |

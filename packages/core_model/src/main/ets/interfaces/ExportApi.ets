@@ -9,6 +9,14 @@ export interface ExportResult {
   filePath: string;
   bytes: number;
   sessionCount: number;
+  missingAttachments: number;
+}
+
+export interface ImportSessionIssue {
+  sessionId: string;
+  title: string;
+  kind: 'partial' | 'missing' | 'failed';
+  message: string;
 }
 
 /** 导入结果。 */
@@ -16,6 +24,7 @@ export interface ImportResult {
   sessions: SessionMeta[];
   skipped: number;
   warnings: string[];
+  issues: ImportSessionIssue[];
 }
 
 export interface SessionExporterApi {
@@ -26,7 +35,7 @@ export interface SessionExporterApi {
   exportAll(): Promise<ExportResult>;
 
   /** 导入 ZIP（不覆盖已有会话，冲突时改标题追加）。 */
-  importZip(zipPath: string): Promise<ImportResult>;
+  importZip(zipPath: string, retrySessionIds?: string[]): Promise<ImportResult>;
 
   /** 导出目录（应用沙箱内的 exports/），供 UI 展示与分享。 */
   exportDir(): string;

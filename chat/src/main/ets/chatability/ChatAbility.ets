@@ -2,6 +2,7 @@ import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.Ab
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { AppServices } from '../app/AppServices';
+import { LanEditorServer } from '../bridge/LanEditorServer';
 
 const DOMAIN = 0x1A2B;
 const TAG = 'ChatAnyWhere';
@@ -32,6 +33,7 @@ export default class ChatAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    LanEditorServer.get().stop().catch(() => {});
     hilog.info(DOMAIN, TAG, 'Ability onDestroy');
   }
 
@@ -61,6 +63,7 @@ export default class ChatAbility extends UIAbility {
   }
 
   onBackground(): void {
+    LanEditorServer.get().stop().catch(() => {});
     hilog.info(DOMAIN, TAG, 'Ability onBackground');
   }
 }

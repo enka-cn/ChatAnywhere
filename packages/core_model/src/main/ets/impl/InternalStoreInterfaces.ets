@@ -4,7 +4,7 @@
  * ArkTS 不支持结构化类型（arkts-no-structural-typing），实现类必须显式 `implements`，
  * 因此把「RdbRepository 额外提供的两项落盘能力」单独声明，避免在工厂里做鸭子类型传参。
  */
-import { SessionMeta } from '../interfaces/ModelTypes';
+import { ConversationNode, SessionMeta } from '../interfaces/ModelTypes';
 
 /**
  * 会话根分支的持久化。
@@ -17,9 +17,10 @@ export interface RootBranchStore {
 }
 
 /**
- * 会话元信息按归档原 id 落盘（导入用）。
- * SessionRepositoryApi 只有 createSession（总是生成新 id），而导入需要保留原 id。
+ * 导入会话及其节点使用同一事务，任何 ID 冲突都应回滚整段会话。
  */
 export interface SessionArchiveStore {
-  upsertSession(meta: SessionMeta): Promise<void>;
+  insertArchiveSession(meta: SessionMeta, nodes: ConversationNode[], rootId: string | null): Promise<void>;
+  readArchiveSessions(sessionId: string | undefined,
+    visit: (meta: SessionMeta, nodes: ConversationNode[], rootId: string | null) => Promise<void>): Promise<void>;
 }

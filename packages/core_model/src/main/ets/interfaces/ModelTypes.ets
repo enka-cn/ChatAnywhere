@@ -54,6 +54,8 @@ export interface VendorRaw {
 
 /** 会话轨迹中的最小语义单元。 */
 export interface CanonicalItem {
+  /** checkpoint_summary 覆盖的完整历史前缀，按路径顺序记录。 */
+  coveredNodeIds?: string[];
   id: string;
   kind: ItemKind;
   /** text / reasoning / checkpoint_summary 的正文。 */
@@ -71,6 +73,7 @@ export interface CanonicalItem {
   dataUrl?: string;
   /** image / file_ref 优先使用 Files API file_id，避免大 Base64。 */
   fileId?: string;
+  attachmentMissing?: boolean;
   mimeType?: string;
   /** tool_result 是否为错误。 */
   isError?: boolean;

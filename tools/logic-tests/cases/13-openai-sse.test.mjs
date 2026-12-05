@@ -54,13 +54,13 @@ if (!m) {
     assert.equal(second[0].payload.argumentsDelta, '{"city":"北京"}');
   });
 
-  test('finish_reason=stop 且有未收尾工具时补 tool_call_delta phase=end', () => {
+  test('finish_reason=stop 补齐工具结束事件并发出 completed', () => {
     const st = freshState();
     m.parseOpenAiSse(st, '',
       '{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"f"}}]}}]}');
     const out = m.parseOpenAiSse(st, '',
       '{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}');
-    assert.deepEqual(types(out), ['tool_call_delta']);
+    assert.deepEqual(types(out), ['tool_call_delta', 'completed']);
     assert.equal(out[0].payload.phase, 'end');
     assert.equal(out[0].payload.callId, 'call_9');
     assert.equal(st.toolIds.size, 0);
