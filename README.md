@@ -31,11 +31,6 @@ pwsh tools/build.ps1 -Module core_model
 ```
 产物：`chat/build/default/outputs/default/chat-default-unsigned.hap`
 
-> **签名说明**：工程已带 DevEco 自动签名配置；但本机签名材料在 CLI 下会报 `11014003 Init keystore failed`（环境问题，与源码无关）。
-> `tools/build.ps1` 检测到该错误时会临时跳过签名重跑，并在结束后自动恢复 `build-profile.json5`，此时输出
-> `BUILD-OK (all) [unsigned verification: ...]`——用于编译验证，产物为 unsigned HAP；真机安装请在 DevEco Studio 中用自动签名运行。
-> 仅需审查源码时，建议先读 [`docs/REVIEW_GUIDE.md`](docs/REVIEW_GUIDE.md)（阅读顺序、重点审查项与已验证/未验证边界）。
-
 ### 1.3 运行
 1. DevEco Studio 打开工程根目录。
 2. `File > Project Structure > Signing Configs` 勾选自动签名。
